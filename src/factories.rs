@@ -1,20 +1,21 @@
-//! Factory for the Deriverse data client (spec §2.4). Holds the shared
-//! [`FeedFreshness`] so the data client's drain writes into the same handle
-//! the M1b exec client's MARKET gate will read (pacifica BboCache pattern:
-//! construct one handle, hand it to BOTH factories).
+//! Factories for the Deriverse data and execution clients (spec §2.4).
 
 use std::{any::Any, cell::RefCell, rc::Rc};
 
 use nautilus_common::{
     cache::CacheView,
-    clients::DataClient,
+    clients::{DataClient, ExecutionClient},
     clock::Clock,
-    factories::{ClientConfig, DataClientFactory},
+    factories::{ClientConfig, DataClientFactory, ExecutionClientFactory},
 };
-use nautilus_model::identifiers::ClientId;
+use nautilus_live::ExecutionClientCore;
+use nautilus_model::enums::{AccountType, OmsType};
+use nautilus_model::identifiers::{AccountId, ClientId, TraderId};
 
+use crate::common::consts::DERIVERSE_VENUE;
 use crate::config::{DeriverseDataClientConfig, DeriverseExecClientConfig};
-use crate::data::{DeriverseDataClient, FeedFreshness};
+use crate::data::DeriverseDataClient;
+use crate::execution::DeriverseExecutionClient;
 
 impl ClientConfig for DeriverseDataClientConfig {
     fn as_any(&self) -> &dyn Any {
@@ -29,23 +30,7 @@ impl ClientConfig for DeriverseExecClientConfig {
 }
 
 #[derive(Debug, Default)]
-pub struct DeriverseDataClientFactory {
-    freshness: FeedFreshness,
-}
-
-impl DeriverseDataClientFactory {
-    /// Build a factory sharing `freshness` with the (M1b) exec factory.
-    #[must_use]
-    pub fn with_shared_freshness(freshness: FeedFreshness) -> Self {
-        Self { freshness }
-    }
-
-    /// The shared handle (clone into the M1b exec factory).
-    #[must_use]
-    pub fn freshness(&self) -> FeedFreshness {
-        self.freshness.clone()
-    }
-}
+pub struct DeriverseDataClientFactory;
 
 impl DataClientFactory for DeriverseDataClientFactory {
     fn create(
@@ -64,14 +49,10 @@ impl DataClientFactory for DeriverseDataClientFactory {
                 )
             })?
             .clone();
-        // F1: the shared handle may be Default-constructed (threshold 0) —
-        // plumb the config's staleness threshold into it BEFORE the client
-        // (and its watchdog) starts reading it.
-        self.freshness
-            .set_staleness_threshold_slots(cfg.staleness_threshold_slots);
-        let client = DeriverseDataClient::new(ClientId::from(name), cfg)?
-            .with_freshness(self.freshness.clone());
-        Ok(Box::new(client))
+        Ok(Box::new(DeriverseDataClient::new(
+            ClientId::from(name),
+            cfg,
+        )?))
     }
 
     fn name(&self) -> &str {
@@ -83,44 +64,67 @@ impl DataClientFactory for DeriverseDataClientFactory {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Builds [`DeriverseExecutionClient`]s whose `AccountId` is the factory's
+/// (spec §2.4).
+#[derive(Clone, Debug)]
+pub struct DeriverseExecutionClientFactory {
+    trader_id: TraderId,
+    account_id: AccountId,
+}
 
-    #[test]
-    fn factory_shares_one_freshness_handle() {
-        let shared = FeedFreshness::new(50);
-        let factory = DeriverseDataClientFactory::with_shared_freshness(shared.clone());
-        shared.note_heartbeat(123);
-        assert_eq!(factory.freshness().heartbeat_slot(), 123);
-        assert_eq!(factory.name(), "DERIVERSE");
-        assert_eq!(factory.config_type(), "DeriverseDataClientConfig");
+impl DeriverseExecutionClientFactory {
+    #[must_use]
+    pub fn new(trader_id: TraderId, account_id: AccountId) -> Self {
+        Self {
+            trader_id,
+            account_id,
+        }
     }
 
-    #[test]
-    fn factory_created_client_freshness_carries_config_threshold() {
-        use nautilus_common::{cache::Cache, clock::TestClock};
+    /// The client's core (spec §2.4): `OmsType::Netting`, `AccountType::Cash`,
+    /// no base currency.
+    #[must_use]
+    pub fn core(&self, name: &str, cache: CacheView) -> ExecutionClientCore {
+        ExecutionClientCore::new(
+            self.trader_id,
+            ClientId::from(name),
+            *DERIVERSE_VENUE,
+            OmsType::Netting,
+            self.account_id,
+            AccountType::Cash,
+            None,
+            cache,
+        )
+    }
+}
 
-        // Default factory handle starts at threshold 0 — create() must
-        // overwrite it with the config's value (review F1).
-        let factory = DeriverseDataClientFactory::default();
-        assert_eq!(factory.freshness().staleness_threshold_slots(), 0);
-        let cfg = DeriverseDataClientConfig {
-            staleness_threshold_slots: 77,
-            ..Default::default()
-        };
-        let cache = CacheView::new(Rc::new(RefCell::new(Cache::default())));
-        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
-        let client = factory
-            .create("DERIVERSE-TEST", &cfg, cache, clock)
-            .expect("create");
-        drop(client);
-        // The factory handle IS the client's handle (shared Arc), so this
-        // read is what the client's watchdog sees.
-        assert_eq!(
-            factory.freshness().staleness_threshold_slots(),
-            77,
-            "factory-created client's freshness must carry the config threshold, not 0"
-        );
+impl ExecutionClientFactory for DeriverseExecutionClientFactory {
+    fn create(
+        &self,
+        name: &str,
+        config: &dyn ClientConfig,
+        cache: CacheView,
+    ) -> anyhow::Result<Box<dyn ExecutionClient>> {
+        let cfg = config
+            .as_any()
+            .downcast_ref::<DeriverseExecClientConfig>()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid config type for DeriverseExecutionClientFactory; expected DeriverseExecClientConfig, was {config:?}"
+                )
+            })?
+            .clone();
+        Ok(Box::new(DeriverseExecutionClient::new(
+            self.core(name, cache),
+            cfg,
+        )?))
+    }
+
+    fn name(&self) -> &str {
+        "DERIVERSE"
+    }
+
+    fn config_type(&self) -> &str {
+        "DeriverseExecClientConfig"
     }
 }

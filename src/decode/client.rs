@@ -83,19 +83,29 @@ pub fn decode_client_primary(
     Ok((header, assets))
 }
 
-/// Venue-held spot balance for `token_id`, raw `10^-token_decs` units.
-/// `Ok(None)` = no Token record for that id (zero holdings).
-pub fn client_spot_token_balance(
-    bytes: &[u8],
-    expected_version: u32,
-    token_id: u32,
-) -> anyhow::Result<Option<i64>> {
-    let (_header, assets) = decode_client_primary(bytes, expected_version)?;
+/// The Token record value of `token_id` among a ClientPrimary's decoded
+/// `records`, raw `10^-token_decs` units (spec §1.8 `R`). `None` = no Token
+/// record for that id (zero holdings).
+#[must_use]
+pub fn client_spot_token_balance(records: &[AssetRecord], token_id: u32) -> Option<i64> {
     let token_tag = asset_tag(AssetType::Token as u32);
-    Ok(assets
+    records
         .iter()
         .find(|r| asset_tag(r.asset_id) == token_tag && asset_id_value(r.asset_id) == token_id)
-        .map(|r| r.value))
+        .map(|r| r.value)
+}
+
+/// `(instr_id, temp_id)` of every `SpotOrders` row (asset tag 3), in record
+/// order (kit `client-queries.ts:78–93`): the key of instrument `instr_id`'s
+/// `SpotClientInfo` row (spec §1.8).
+#[must_use]
+pub fn spot_orders_records(records: &[AssetRecord]) -> Vec<(u32, u32)> {
+    let spot_orders_tag = asset_tag(AssetType::SpotOrders as u32);
+    records
+        .iter()
+        .filter(|r| asset_tag(r.asset_id) == spot_orders_tag)
+        .map(|r| (asset_id_value(r.asset_id), r.temp_id))
+        .collect()
 }
 
 /// Largest integer f64 represents exactly (2^53): above it, `raw as f64`
@@ -180,14 +190,30 @@ mod tests {
                 rec(AssetType::Token as u32, 5, 7),
             ],
         );
-        assert_eq!(
-            client_spot_token_balance(&bytes, 1, 2).unwrap(),
-            Some(5_000_000_000)
-        );
-        assert_eq!(client_spot_token_balance(&bytes, 1, 5).unwrap(), Some(7));
+        let (_header, records) = decode_client_primary(&bytes, 1).unwrap();
+        assert_eq!(client_spot_token_balance(&records, 2), Some(5_000_000_000));
+        assert_eq!(client_spot_token_balance(&records, 5), Some(7));
         // Id 7 exists only as an LP record: no TOKEN holdings.
-        assert_eq!(client_spot_token_balance(&bytes, 1, 7).unwrap(), None);
-        assert_eq!(client_spot_token_balance(&bytes, 1, 9).unwrap(), None);
+        assert_eq!(client_spot_token_balance(&records, 7), None);
+        assert_eq!(client_spot_token_balance(&records, 9), None);
+    }
+
+    #[test]
+    fn spot_orders_records_yield_instr_and_temp_id() {
+        let with_temp = |type_bits: u32, id: u32, temp_id: u32| AssetRecord {
+            asset_id: type_bits | id,
+            temp_id,
+            value: 438_307_779,
+        };
+        let records = [
+            with_temp(AssetType::Token as u32, 0, 5),
+            with_temp(AssetType::SpotOrders as u32, 0, 7),
+            with_temp(AssetType::SpotLp as u32, 2, 1),
+            with_temp(AssetType::Perp as u32, 2, 4),
+            with_temp(AssetType::SpotOrders as u32, 3, 2),
+        ];
+        assert_eq!(spot_orders_records(&records), vec![(0, 7), (3, 2)]);
+        assert!(spot_orders_records(&records[..1]).is_empty());
     }
 
     #[test]

@@ -1,0 +1,3267 @@
+//! Execution-client integration tests (M1c: spec §1.4, §1.8, §1.9, §2.4),
+//! offline over `common::ScriptedRpc`. The first tests pin the mock itself:
+//! offline directory discovery, the per-send confirm scripts that drive
+//! `TxSender`, and the sent-transaction decoder. The client tests follow:
+//! factory, connect, the spec §1.8 account state, the task registry,
+//! `submit_order` / `submit_order_list` (spec §1.4, §1.9), then cancel,
+//! modify, query, the reports, teardown and the reconnect re-poll (spec §2.4,
+//! Invariants 16, 17).
+
+mod common;
+
+use std::cell::RefCell;
+use std::mem::offset_of;
+use std::rc::Rc;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use solana_pubkey::Pubkey;
+
+use nautilus_common::cache::{Cache, CacheView};
+use nautilus_common::clients::ExecutionClient;
+use nautilus_common::factories::ExecutionClientFactory;
+use nautilus_common::live::runner::replace_exec_event_sender;
+use nautilus_common::messages::execution::{
+    BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
+    GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
+    ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
+};
+use nautilus_common::messages::ExecutionEvent;
+use nautilus_core::{UnixNanos, UUID4};
+use nautilus_model::enums::{
+    AccountType, LiquiditySide, OmsType, OrderSide, TimeInForce, TriggerType,
+};
+use nautilus_model::events::{AccountState, OrderAccepted, OrderEventAny, OrderSubmitted};
+use nautilus_model::identifiers::{
+    ClientId as NtClientId, ClientOrderId, InstrumentId, OrderListId, StrategyId, Symbol,
+    VenueOrderId,
+};
+use nautilus_model::instruments::{CryptoPerpetual, InstrumentAny};
+use nautilus_model::orders::{
+    LimitOrder, MarketOrder, Order, OrderAny, OrderList, StopMarketOrder,
+};
+use nautilus_model::types::{AccountBalance, Currency, Money, Price, Quantity};
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::task::AbortHandle;
+
+use nautilus_deriverse::common::consts::{
+    DERIVERSE_VENUE, INSTR_SNAPSHOT_LEN, PROGRAM_ID, PROGRAM_VERSION, USDC_MINT, WSOL_MINT,
+};
+use nautilus_deriverse::config::{DeriverseDataClientConfig, DeriverseExecClientConfig};
+use nautilus_deriverse::data::instrument_from_meta;
+use nautilus_deriverse::decode::client::{decode_client_primary, spot_orders_records};
+use nautilus_deriverse::decode::instr::decode_instr_account;
+use nautilus_deriverse::decode::logs::{LOG_TRUNCATED, PROGRAM_DATA_PREFIX};
+use nautilus_deriverse::decode::spot::spot_client_info;
+use nautilus_deriverse::execution::{
+    DeriverseExecutionClient, ACCOUNT_STATE_INTERVAL_SECS, DERIVERSE_NOTHING_RESTS,
+    DERIVERSE_NOT_CONNECTED, DERIVERSE_NO_POSTONLY, DERIVERSE_NO_QUOTE, DERIVERSE_NO_REDUCEONLY,
+    DERIVERSE_PERP_UNAVAILABLE, DERIVERSE_PROGRAM_ERROR, DERIVERSE_QTY_ZERO_RAW,
+    DERIVERSE_RESTING_ORDERS, DERIVERSE_SUBMIT_ERROR, DERIVERSE_UNKNOWN_INSTRUMENT,
+    DERIVERSE_UNSUPPORTED_ORDER_TYPE,
+};
+use nautilus_deriverse::factories::DeriverseExecutionClientFactory;
+use nautilus_deriverse::rpc::http::definitive_reject;
+use nautilus_deriverse::rpc::{SendError, SolanaRpc};
+use nautilus_deriverse::tx::accounts::{
+    resolve_directory, resolve_instrument_lut, spot_client_infos_address, VenueContext,
+};
+use nautilus_deriverse::tx::build::{NewSpotOrderArgs, TxBuilder, VersionedTransaction};
+use nautilus_deriverse::tx::keys::signer_pubkey;
+use nautilus_deriverse::tx::send::{SubmitOutcome, TxSender, ROOTING_MARGIN_SLOTS};
+
+use bytemuck::Zeroable;
+use drv_models::log::{
+    log_type, SpotFeesReport, SpotFillOrderReport, SpotNewOrderReport, SpotPlaceOrderReport,
+};
+use drv_models::new_types::client::ClientId;
+use drv_models::state::instrument::InstrAccountHeader;
+use drv_models::state::spots::spot_infos::SpotClientInfo;
+use drv_models::state::types::account_type::AccountType as DrvAccountType;
+use drv_models::state::types::{AssetRecord, AssetType, CappedI64};
+
+use common::{
+    account_id, blockhash, capture_logs, captured_logs, client_primary_bytes, confirmed_status,
+    drain, eventually, fixture_logs, instr0_pubkey, instr_snapshot_with_tob, program_data_lines,
+    sent_new_spot_order, signing_key, spot_client_infos_bytes, test_client, token_state_bytes,
+    trader_id, tx_signature, Method, ScriptedRpc, SendScript, Seq, BLOCKHASH_LVBH, SLOT_A, TX_SLOT,
+    USDC_TOKEN_ID, WSOL_TOKEN_ID,
+};
+
+fn program_id() -> Pubkey {
+    Pubkey::from_str(PROGRAM_ID).expect("program id")
+}
+
+async fn fixture_ctx(rpc: &ScriptedRpc) -> VenueContext {
+    let dir = resolve_directory(rpc, &program_id(), PROGRAM_VERSION)
+        .await
+        .expect("offline directory");
+    VenueContext::new(dir, signer_pubkey(&signing_key()))
+}
+
+fn builder(ctx: &VenueContext) -> TxBuilder<'_> {
+    TxBuilder {
+        ctx,
+        compute_unit_limit: 400_000,
+        compute_unit_price_microlamports: 1_000,
+    }
+}
+
+fn spot_ioc_tx(ctx: &VenueContext, side: u8, qty_raw: i64) -> VersionedTransaction {
+    let b = builder(ctx);
+    let ix = b
+        .new_spot_order_ix_raw(
+            &NewSpotOrderArgs {
+                instr_id: 0,
+                side,
+                ioc: 1,
+                order_type: 0,
+                price: 76.72,
+                qty: 0.0,
+                edge_price: 0.0,
+            },
+            qty_raw,
+        )
+        .expect("spot order ix");
+    b.build_signed_tx(&[ix], &signing_key(), &blockhash(), &[])
+        .expect("signed tx")
+}
+
+#[tokio::test]
+async fn scripted_rpc_resolves_directory_offline() {
+    let rpc = ScriptedRpc::mainnet();
+    let dir = resolve_directory(&rpc, &program_id(), PROGRAM_VERSION)
+        .await
+        .expect("offline directory");
+
+    assert_eq!(dir.tokens.len(), 2);
+    let usdc = &dir.tokens[&USDC_TOKEN_ID];
+    let wsol = &dir.tokens[&WSOL_TOKEN_ID];
+    assert_eq!(
+        (usdc.mint.to_string().as_str(), usdc.decimals),
+        (USDC_MINT, 6)
+    );
+    assert_eq!(
+        (wsol.mint.to_string().as_str(), wsol.decimals),
+        (WSOL_MINT, 9)
+    );
+
+    assert_eq!(dir.instruments.len(), 1);
+    let m = &dir.instruments[&0];
+    assert_eq!(m.account.to_string(), instr0_pubkey());
+    assert_eq!(
+        (
+            m.asset_token_id,
+            m.crncy_token_id,
+            m.asset_decs,
+            m.crncy_decs
+        ),
+        (WSOL_TOKEN_ID, USDC_TOKEN_ID, 9, 6)
+    );
+    assert_eq!(rpc.calls(Method::GetProgramAccounts), 2);
+
+    // The 6-dp variant differs from the mainnet instrument in the asset
+    // decimals only.
+    let dir6 = resolve_directory(&ScriptedRpc::mainnet_6dp(), &program_id(), PROGRAM_VERSION)
+        .await
+        .expect("offline 6-dp directory");
+    let m6 = &dir6.instruments[&0];
+    assert_eq!(
+        (
+            m6.asset_token_id,
+            m6.crncy_token_id,
+            m6.asset_decs,
+            m6.crncy_decs
+        ),
+        (WSOL_TOKEN_ID, USDC_TOKEN_ID, 6, 6)
+    );
+    assert_eq!(m6.account, m.account);
+}
+
+#[tokio::test]
+async fn directory_drops_every_instrument_whose_symbol_another_builds() {
+    // Tokens 3 and 4: two uncurated mints alike in their first four base58
+    // characters (they differ in the last byte only), so both tickers are
+    // one `MINT` prefix. Token 5 has its own prefix.
+    capture_logs();
+    let rpc = ScriptedRpc::mainnet();
+    let alike_a = Pubkey::new_from_array([42u8; 32]);
+    let mut b = [42u8; 32];
+    b[31] = 43;
+    let alike_b = Pubkey::new_from_array(b);
+    let own = Pubkey::new_from_array([7u8; 32]);
+    assert_eq!(alike_a.to_string()[..4], alike_b.to_string()[..4]);
+    assert_ne!(alike_a.to_string()[..4], own.to_string()[..4]);
+    let tokens = [
+        (USDC_TOKEN_ID, Pubkey::from_str(USDC_MINT).expect("usdc"), 6),
+        (WSOL_TOKEN_ID, Pubkey::from_str(WSOL_MINT).expect("wsol"), 9),
+        (3, alike_a, 9),
+        (4, alike_b, 9),
+        (5, own, 9),
+    ]
+    .into_iter()
+    .map(|(id, mint, decimals)| {
+        let account = Pubkey::new_from_array([100 + id as u8; 32]).to_string();
+        (
+            account,
+            token_state_bytes(id, &mint, &Pubkey::default(), decimals),
+        )
+    })
+    .collect();
+    rpc.set_program_accounts(DrvAccountType::Token as u32, tokens);
+    // Instrument i (1..=3) trades token i + 2 against USDC.
+    let mut instrs = vec![(instr0_pubkey(), instr_snapshot_with_tob(1, 2))];
+    for instr_id in 1..=3u32 {
+        let mut snap = instr_snapshot_with_tob(1, 2);
+        for (at, value) in [
+            (offset_of!(InstrAccountHeader, instr_id), instr_id),
+            (offset_of!(InstrAccountHeader, asset_token_id), instr_id + 2),
+        ] {
+            snap[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        instrs.push((
+            Pubkey::new_from_array([40 + instr_id as u8; 32]).to_string(),
+            snap,
+        ));
+    }
+    rpc.set_program_accounts(DrvAccountType::Instr as u32, instrs);
+
+    let dir = resolve_directory(&rpc, &program_id(), PROGRAM_VERSION)
+        .await
+        .expect("directory");
+
+    assert_eq!(
+        dir.tokens.keys().copied().collect::<Vec<_>>(),
+        [USDC_TOKEN_ID, WSOL_TOKEN_ID, 3, 4, 5]
+    );
+    assert_eq!(dir.instruments.keys().copied().collect::<Vec<_>>(), [0, 3]);
+    let warns: Vec<String> = captured_logs()
+        .into_iter()
+        .filter(|(level, _)| *level == log::Level::Warn)
+        .map(|(_, line)| line)
+        .collect();
+    for (i, j, mint_i, mint_j) in [(1, 2, alike_a, alike_b), (2, 1, alike_b, alike_a)] {
+        assert!(
+            warns.iter().any(|l| l.contains(&format!(
+                "instruments {i} (mints {mint_i}/{USDC_MINT}) and {j} (mints {mint_j}/{USDC_MINT})"
+            )) && l.ends_with(&format!(": {i} skipped"))),
+            "{warns:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn scripted_rpc_drives_tx_sender_to_confirmed_and_expired() {
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let ctx = fixture_ctx(&rpc).await;
+    let logs = fixture_logs("tx_2m7vZAmp");
+    // Send 1 confirms with the fixture logs. Send 2 fails at transport
+    // level and never lands: the first ledger answer comes from a node
+    // one slot short of slot_A + ROOTING_MARGIN_SLOTS (no proof), the
+    // second from a node at the margin (proof).
+    let mut expires = SendScript::expires();
+    expires.searched = Seq::of([
+        (SLOT_A + ROOTING_MARGIN_SLOTS - 1, None),
+        (SLOT_A + ROOTING_MARGIN_SLOTS, None),
+    ]);
+    rpc.set_send_scripts(vec![
+        SendScript::confirmed(438_307_779, logs.clone()),
+        expires,
+    ]);
+    rpc.push_send(Ok(()));
+    rpc.push_send(Err(SendError::Transport("connection reset".to_string())));
+
+    let dyn_rpc: Arc<dyn SolanaRpc> = rpc.clone();
+    let sender = TxSender {
+        rpc: dyn_rpc,
+        poll_interval_ms: 1,
+    };
+    let tx1 = spot_ioc_tx(&ctx, 0, 1_000);
+    let tx2 = spot_ioc_tx(&ctx, 1, 2_000);
+    assert_ne!(tx1.signature_base58(), tx2.signature_base58());
+
+    assert_eq!(
+        sender
+            .submit_and_confirm(&tx1, BLOCKHASH_LVBH)
+            .await
+            .unwrap(),
+        SubmitOutcome::Confirmed {
+            slot: 438_307_779,
+            logs,
+            err: None,
+        }
+    );
+    assert_eq!(rpc.calls(Method::GetEpochInfo), 0);
+
+    assert_eq!(
+        sender
+            .submit_and_confirm(&tx2, BLOCKHASH_LVBH)
+            .await
+            .unwrap(),
+        SubmitOutcome::Expired
+    );
+    assert_eq!(rpc.calls(Method::SendTransaction), 2);
+    assert_eq!(rpc.sent(), vec![tx1.base64(), tx2.base64()]);
+    assert_eq!(rpc.calls(Method::GetSignatureStatus), 3);
+    assert_eq!(rpc.calls(Method::GetEpochInfo), 1);
+    assert_eq!(rpc.calls(Method::GetSignatureStatusSearched), 2);
+    assert_eq!(rpc.calls(Method::GetTransaction), 1);
+    assert_eq!(rpc.answer_times(Method::GetTransaction).len(), 1);
+}
+
+#[tokio::test]
+async fn sent_tx_decodes_back_to_new_spot_order_data() {
+    let rpc = ScriptedRpc::mainnet();
+    let ctx = fixture_ctx(&rpc).await;
+    let meta = ctx.dir.instruments[&0].clone();
+    let b = builder(&ctx);
+    let ix = b
+        .new_spot_order_ix_raw(
+            &NewSpotOrderArgs {
+                instr_id: 0,
+                side: 1,
+                ioc: 1,
+                order_type: 0,
+                price: 76.72,
+                qty: 0.064_514_173,
+                edge_price: 0.0,
+            },
+            64_514_173,
+        )
+        .unwrap();
+
+    // A LUT holding every non-signer account of the order, read through the
+    // scripted account map: the sent message is LUT-compressed.
+    let mut lut = vec![0u8; 56];
+    for a in ix.accounts.iter().filter(|a| !a.is_signer) {
+        lut.extend_from_slice(a.pubkey.as_ref());
+    }
+    rpc.set_account(&meta.lut_address.to_string(), &[7], lut);
+    let resolved = resolve_instrument_lut(&rpc, &meta).await.unwrap();
+    assert_eq!(resolved.addresses.len(), ix.accounts.len() - 1);
+
+    let (hash, lvbh) = rpc.get_latest_blockhash().await.unwrap();
+    assert_eq!(
+        (hash.as_str(), lvbh),
+        (blockhash().as_str(), BLOCKHASH_LVBH)
+    );
+    let tx = b
+        .build_signed_tx(&[ix], &signing_key(), &hash, &[resolved])
+        .unwrap();
+    let sig = rpc.send_transaction(&tx.base64()).await.unwrap();
+    assert_eq!(sig, tx.signature_base58());
+
+    let sent = rpc.sent();
+    assert_eq!(sent, vec![tx.base64()]);
+    let d = sent_new_spot_order(&sent[0]);
+    assert_eq!((d.tag, d.ioc, d.order_type, d.side), (12, 1, 0, 1));
+    assert_eq!(d.instr_id.0, 0);
+    assert_eq!(d.price, 76_720_000_000);
+    assert_eq!(d.amount.value, 64_514_173);
+    assert_eq!(d.edge_price, 0);
+}
+
+#[tokio::test]
+async fn scripted_accounts_and_venue_builders_round_trip() {
+    let rpc = ScriptedRpc::mainnet();
+
+    // Per-pubkey slot sequence (the last slot repeats), data_slice applied
+    // and recorded per call.
+    let records = [
+        AssetRecord {
+            asset_id: AssetType::Token as u32 | WSOL_TOKEN_ID,
+            temp_id: 0,
+            value: 5_000_000,
+        },
+        AssetRecord {
+            asset_id: AssetType::SpotOrders as u32,
+            temp_id: 3,
+            value: 0,
+        },
+    ];
+    let primary = client_primary_bytes(&records);
+    rpc.set_account(
+        "ClientPrimary1111111111111111111111111111111",
+        &[105, 101],
+        primary.clone(),
+    );
+    let (slot, bytes) = rpc
+        .get_account_info("ClientPrimary1111111111111111111111111111111", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((slot, bytes.len()), (105, primary.len()));
+    let (slot, bytes) = rpc
+        .get_account_info(
+            "ClientPrimary1111111111111111111111111111111",
+            Some((0, 280)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((slot, bytes.as_slice()), (101, &primary[..280]));
+    let (slot, _) = rpc
+        .get_account_info("ClientPrimary1111111111111111111111111111111", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(slot, 101);
+    assert!(rpc
+        .get_account_info("Absent", None)
+        .await
+        .unwrap()
+        .is_none());
+    rpc.set_account_info_failure("Absent", true);
+    assert!(rpc.get_account_info("Absent", None).await.is_err());
+    assert_eq!(
+        rpc.account_calls(),
+        vec![
+            (
+                "ClientPrimary1111111111111111111111111111111".to_string(),
+                None
+            ),
+            (
+                "ClientPrimary1111111111111111111111111111111".to_string(),
+                Some((0, 280))
+            ),
+            (
+                "ClientPrimary1111111111111111111111111111111".to_string(),
+                None
+            ),
+            ("Absent".to_string(), None),
+            ("Absent".to_string(), None),
+        ]
+    );
+
+    // client_primary_bytes decodes through the crate decoder.
+    let (header, recs) = decode_client_primary(&primary, PROGRAM_VERSION).unwrap();
+    assert_eq!(header.id, ClientId(65));
+    assert_eq!(recs.len(), 2);
+    assert_eq!(spot_orders_records(&recs), vec![(0, 3)]);
+
+    // spot_client_infos_bytes: row temp_id at 24 + 64·temp_id.
+    let row = SpotClientInfo {
+        client: ClientId(65),
+        avail_asset_tokens: CappedI64 { value: 11 },
+        in_orders_crncy_tokens: CappedI64 { value: 22 },
+        ..SpotClientInfo::zeroed()
+    };
+    let infos = spot_client_infos_bytes(&[SpotClientInfo::zeroed(), row]);
+    assert_eq!(infos.len(), 24 + 2 * 64);
+    let got = spot_client_info(&infos, PROGRAM_VERSION, 0, 1).unwrap();
+    assert_eq!(got.client, ClientId(65));
+    assert_eq!(got.avail_asset_tokens.value, 11);
+    assert_eq!(got.in_orders_crncy_tokens.value, 22);
+    assert!(spot_client_info(&infos, PROGRAM_VERSION, 1, 1).is_err());
+
+    // instr_snapshot_with_tob: spot ladder level 0; a zero px empties the
+    // ladder (spec §1.3).
+    let snap = decode_instr_account(
+        &instr_snapshot_with_tob(76_000_000_000, 0),
+        0,
+        PROGRAM_VERSION,
+    )
+    .unwrap();
+    assert_eq!(snap.spot_bids.top().unwrap().px, 76_000_000_000);
+    assert_eq!(snap.spot_asks.len, 0);
+    let snap = decode_instr_account(
+        &instr_snapshot_with_tob(76_000_000_000, 76_100_000_000),
+        0,
+        PROGRAM_VERSION,
+    )
+    .unwrap();
+    assert_eq!(snap.spot_asks.top().unwrap().px, 76_100_000_000);
+
+    // program_data_lines re-frames the fixture's own report payloads.
+    let logs = fixture_logs("tx_2m7vZAmp");
+    let payloads: Vec<Vec<u8>> = logs
+        .iter()
+        .filter_map(|l| l.strip_prefix(PROGRAM_DATA_PREFIX))
+        .map(|b64| {
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(payloads.len(), 4);
+    let framed = program_data_lines(&payloads.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    let data_lines = |v: &[String]| -> Vec<String> {
+        v.iter()
+            .filter(|l| l.starts_with(PROGRAM_DATA_PREFIX))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(data_lines(&framed), data_lines(&logs));
+    assert_eq!(framed.len(), 6);
+    assert!(framed[0].ends_with("invoke [1]") && framed[5].ends_with("success"));
+}
+
+// ── Client: factory, connect, account state (spec §1.8, §2.4) ──
+
+fn token_row(token_id: u32, value: i64) -> AssetRecord {
+    AssetRecord {
+        asset_id: AssetType::Token as u32 | token_id,
+        temp_id: 0,
+        value,
+    }
+}
+
+/// Instrument 0's `SpotOrders` row.
+fn spot_orders_row(temp_id: u32) -> AssetRecord {
+    AssetRecord {
+        asset_id: AssetType::SpotOrders as u32,
+        temp_id,
+        value: 0,
+    }
+}
+
+/// Our `SpotClientInfo` (client 65): available and in-orders, asset then
+/// crncy, raw.
+fn our_row(avail: (i64, i64), in_orders: (i64, i64)) -> SpotClientInfo {
+    SpotClientInfo {
+        client: ClientId(65),
+        avail_asset_tokens: CappedI64 { value: avail.0 },
+        avail_crncy_tokens: CappedI64 { value: avail.1 },
+        in_orders_asset_tokens: CappedI64 { value: in_orders.0 },
+        in_orders_crncy_tokens: CappedI64 { value: in_orders.1 },
+        ..SpotClientInfo::zeroed()
+    }
+}
+
+/// Instrument 0's `SpotClientInfos` account with `row` at `temp_id`.
+fn infos_with(temp_id: usize, row: SpotClientInfo) -> Vec<u8> {
+    let mut rows = vec![SpotClientInfo::zeroed(); temp_id + 1];
+    rows[temp_id] = row;
+    spot_client_infos_bytes(&rows)
+}
+
+/// The fixture venue's context for `signing_key()`, resolved on its own
+/// mock so the client's mock counts only the client's calls.
+async fn venue_ctx() -> VenueContext {
+    fixture_ctx(&ScriptedRpc::mainnet()).await
+}
+
+fn account_states(events: &[ExecutionEvent]) -> Vec<AccountState> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            ExecutionEvent::Account(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn query() -> QueryAccount {
+    QueryAccount::new(
+        trader_id(),
+        Some(exec_client_id()),
+        account_id(),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    )
+}
+
+fn assert_balance(b: &AccountBalance, total: f64, locked: f64, free: f64) {
+    assert_eq!(
+        (b.total, b.locked, b.free),
+        (
+            Money::new(total, b.currency),
+            Money::new(locked, b.currency),
+            Money::new(free, b.currency)
+        ),
+        "{}",
+        b.currency.code
+    );
+}
+
+#[tokio::test]
+async fn factory_builds_cash_netting_core_without_base_currency() {
+    let factory = DeriverseExecutionClientFactory::new(trader_id(), account_id());
+    assert_eq!(
+        (factory.name(), factory.config_type()),
+        ("DERIVERSE", "DeriverseExecClientConfig")
+    );
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let core = factory.core("DERIVERSE", CacheView::new(cache.clone()));
+    assert_eq!(
+        (core.oms_type, core.account_type, core.base_currency),
+        (OmsType::Netting, AccountType::Cash, None)
+    );
+    assert_eq!(
+        (core.trader_id, core.client_id, core.venue, core.account_id),
+        (
+            trader_id(),
+            exec_client_id(),
+            *DERIVERSE_VENUE,
+            account_id()
+        )
+    );
+
+    let mut client = factory
+        .create(
+            "DERIVERSE",
+            &DeriverseExecClientConfig::default(),
+            CacheView::new(cache.clone()),
+        )
+        .expect("create does no I/O");
+    assert_eq!(client.client_id(), exec_client_id());
+    assert_eq!(client.account_id(), account_id());
+    assert_eq!(client.venue(), *DERIVERSE_VENUE);
+    assert_eq!(client.oms_type(), OmsType::Netting);
+    assert!(!client.is_connected());
+
+    // The emitter's AccountState carries the same account.
+    let (sender, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_exec_event_sender(sender);
+    client.start().unwrap();
+    client
+        .generate_account_state(Vec::new(), Vec::new(), true, UnixNanos::default())
+        .unwrap();
+    let states = account_states(&drain(&mut rx));
+    assert_eq!(states.len(), 1);
+    assert_eq!(
+        (
+            states[0].account_id,
+            states[0].account_type,
+            states[0].base_currency
+        ),
+        (account_id(), AccountType::Cash, None)
+    );
+
+    assert!(factory
+        .create(
+            "DERIVERSE",
+            &DeriverseDataClientConfig::default(),
+            CacheView::new(cache)
+        )
+        .is_err());
+}
+
+#[tokio::test]
+async fn connect_skips_a_spot_orders_row_outside_the_directory() {
+    // Instrument 9 is not in the directory (e.g. dropped as a symbol
+    // collider): its row is skipped with one warn, and the read goes on.
+    capture_logs();
+    let ctx = venue_ctx().await;
+    let meta = &ctx.dir.instruments[&0];
+    let primary = ctx.client_primary.to_string();
+    let infos = spot_client_infos_address(&ctx.dir, meta).to_string();
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_account(
+        &primary,
+        &[200],
+        client_primary_bytes(&[
+            token_row(USDC_TOKEN_ID, 12_340_000),
+            AssetRecord {
+                asset_id: AssetType::SpotOrders as u32 | 9,
+                temp_id: 4,
+                value: 0,
+            },
+            spot_orders_row(1),
+        ]),
+    );
+    rpc.set_account(&infos, &[200], infos_with(1, our_row((0, 0), (0, 0))));
+
+    let (mut client, mut rx, _cache) = test_client(rpc.clone());
+    client.connect().await.expect("connect");
+    assert!(client.is_connected());
+    assert_eq!(
+        rpc.account_calls(),
+        vec![
+            (meta.lut_address.to_string(), None),
+            (primary, None),
+            (infos, Some((0, 24 + 64 * 2))),
+        ]
+    );
+    assert_eq!(account_states(&drain(&mut rx)).len(), 1);
+    let warns: Vec<String> = captured_logs()
+        .into_iter()
+        .filter(|(level, line)| *level == log::Level::Warn && line.contains("SpotOrders row"))
+        .map(|(_, line)| line)
+        .collect();
+    assert_eq!(
+        warns,
+        [
+            "deriverse: SpotOrders row of instr 9 (temp_id 4) is outside the venue directory: \
+             skipped; its available and in-orders tokens are not in the AccountState, nor its \
+             resting orders in the status reports [tm-log:outside-row-skip, window M2]"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn connect_resolves_directory_and_emits_account_state() {
+    let ctx = venue_ctx().await;
+    let meta = &ctx.dir.instruments[&0];
+    let primary = ctx.client_primary.to_string();
+    let infos = spot_client_infos_address(&ctx.dir, meta).to_string();
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_account(
+        &primary,
+        &[200],
+        client_primary_bytes(&[
+            token_row(WSOL_TOKEN_ID, 5_000_000),
+            token_row(USDC_TOKEN_ID, 12_340_000),
+            spot_orders_row(1),
+        ]),
+    );
+    rpc.set_account(
+        &infos,
+        &[200],
+        infos_with(1, our_row((1_000_000, 660_000), (0, 2_000_000))),
+    );
+
+    let (mut client, mut rx, _cache) = test_client(rpc.clone());
+    client.connect().await.expect("connect");
+    assert!(client.is_connected());
+    assert_eq!(rpc.calls(Method::GetProgramAccounts), 2);
+    assert_eq!(
+        rpc.account_calls(),
+        vec![
+            (meta.lut_address.to_string(), None),
+            (primary, None),
+            (infos, Some((0, 24 + 64 * 2))),
+        ]
+    );
+
+    let states = account_states(&drain(&mut rx));
+    assert_eq!(states.len(), 1);
+    let s = &states[0];
+    assert_eq!(
+        (s.account_id, s.account_type, s.base_currency, s.is_reported),
+        (account_id(), AccountType::Cash, None, true)
+    );
+    assert!(s.margins.is_empty());
+    let codes: Vec<&str> = s
+        .balances
+        .iter()
+        .map(|b| b.currency.code.as_str())
+        .collect();
+    assert_eq!(codes, ["USDC", "WSOL"]);
+    // USDC: R 12.34 + A 0.66 free, O 2 locked; WSOL: R 0.005 + A 0.001.
+    assert_balance(&s.balances[0], 15.0, 2.0, 13.0);
+    assert_balance(&s.balances[1], 0.006, 0.0, 0.006);
+    assert_eq!(
+        (
+            s.balances[0].currency.precision,
+            s.balances[1].currency.precision
+        ),
+        (8, 9)
+    );
+    let last_answer = *rpc.answer_times(Method::GetAccountInfo).last().unwrap();
+    assert!(s.ts_event.as_u64() >= last_answer);
+    assert_eq!(client.last_read_slot(), 200);
+    assert_eq!(client.task_count(), 1, "the account-state interval task");
+}
+
+#[tokio::test]
+async fn connect_with_absent_client_primary_emits_no_account_state() {
+    let address = venue_ctx().await.client_primary.to_string();
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, mut rx, _cache) = test_client(rpc);
+    capture_logs();
+    client
+        .connect()
+        .await
+        .expect("connect without a ClientPrimary account");
+    assert!(client.is_connected());
+    assert!(account_states(&drain(&mut rx)).is_empty());
+    let warns: Vec<String> = captured_logs()
+        .into_iter()
+        .filter(|(level, msg)| *level == log::Level::Warn && msg.contains(&address))
+        .map(|(_, msg)| msg)
+        .collect();
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert!(warns[0].contains("drv-setup"), "{}", warns[0]);
+}
+
+#[tokio::test]
+async fn connect_rpc_failure_is_err() {
+    let ctx = venue_ctx().await;
+    let primary = ctx.client_primary.to_string();
+
+    // The ClientPrimary read fails.
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_account_info_failure(&primary, true);
+    let (mut client, mut rx, _cache) = test_client(rpc);
+    assert!(client.connect().await.is_err());
+    assert!(!client.is_connected());
+    assert_eq!(client.task_count(), 0);
+    assert!(drain(&mut rx).is_empty());
+
+    // A SpotClientInfo row of another client (spec §1.8).
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_account(&primary, &[10], client_primary_bytes(&[spot_orders_row(0)]));
+    let mut theirs = our_row((1, 1), (0, 0));
+    theirs.client = ClientId(66);
+    rpc.set_account(
+        &spot_client_infos_address(&ctx.dir, &ctx.dir.instruments[&0]).to_string(),
+        &[10],
+        infos_with(0, theirs),
+    );
+    let (mut client, mut rx, _cache) = test_client(rpc);
+    assert!(client.connect().await.is_err());
+    assert!(!client.is_connected());
+    assert!(drain(&mut rx).is_empty());
+
+    // Directory discovery fails on an empty venue.
+    let (mut client, _rx, _cache) = test_client(Arc::new(ScriptedRpc::empty()));
+    assert!(client.connect().await.is_err());
+    assert!(!client.is_connected());
+
+    // No keypair path and no injected signer.
+    let core = DeriverseExecutionClientFactory::new(trader_id(), account_id()).core(
+        "DERIVERSE",
+        CacheView::new(Rc::new(RefCell::new(Cache::default()))),
+    );
+    let mut client = DeriverseExecutionClient::new(core, DeriverseExecClientConfig::default())
+        .expect("new does no I/O");
+    let e = client.connect().await.unwrap_err();
+    assert!(format!("{e:#}").contains("keypair_path"), "{e:#}");
+}
+
+#[tokio::test]
+async fn account_read_slices_and_least_slot() {
+    let ctx = venue_ctx().await;
+    let primary = ctx.client_primary.to_string();
+    let infos = spot_client_infos_address(&ctx.dir, &ctx.dir.instruments[&0]).to_string();
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_account(
+        &primary,
+        &[105],
+        client_primary_bytes(&[token_row(USDC_TOKEN_ID, 1_000_000), spot_orders_row(3)]),
+    );
+    rpc.set_account(&infos, &[101], infos_with(3, our_row((0, 0), (0, 0))));
+
+    let (mut client, mut rx, _cache) = test_client(rpc.clone());
+    client.connect().await.expect("connect");
+    assert_eq!(
+        rpc.account_calls()[1..],
+        [(primary, None), (infos, Some((0, 280)))]
+    );
+    assert_eq!(account_states(&drain(&mut rx)).len(), 1);
+    assert_eq!(client.last_read_slot(), 101);
+}
+
+#[tokio::test]
+async fn lower_slot_read_is_not_emitted() {
+    let primary = venue_ctx().await.client_primary.to_string();
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_account(
+        &primary,
+        &[100, 90],
+        client_primary_bytes(&[token_row(USDC_TOKEN_ID, 1_000_000)]),
+    );
+    let (mut client, mut rx, _cache) = test_client(rpc.clone());
+    client.connect().await.expect("connect");
+    assert_eq!(account_states(&drain(&mut rx)).len(), 1);
+    assert_eq!(client.last_read_slot(), 100);
+
+    client.query_account(query()).unwrap();
+    eventually(|| client.task_count() == 1).await;
+    let primary_reads = rpc
+        .account_calls()
+        .iter()
+        .filter(|(p, _)| *p == primary)
+        .count();
+    assert_eq!(primary_reads, 2);
+    assert!(drain(&mut rx).is_empty(), "the slot-90 read is not emitted");
+    assert_eq!(client.last_read_slot(), 100);
+}
+
+#[tokio::test]
+async fn query_account_emits_a_read() {
+    let primary = venue_ctx().await.client_primary.to_string();
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_account(
+        &primary,
+        &[300],
+        client_primary_bytes(&[token_row(USDC_TOKEN_ID, 1_000_000)]),
+    );
+    let (mut client, mut rx, _cache) = test_client(rpc.clone());
+
+    // Not connected: no read.
+    client.query_account(query()).unwrap();
+    assert_eq!(client.task_count(), 0);
+    assert!(rpc.account_calls().is_empty());
+
+    client.connect().await.expect("connect");
+    assert_eq!(account_states(&drain(&mut rx)).len(), 1);
+    client.query_account(query()).unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("a read within 2 s")
+        .expect("open channel");
+    assert!(matches!(event, ExecutionEvent::Account(_)), "{event:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn interval_read_emits_every_30_s() {
+    assert_eq!(ACCOUNT_STATE_INTERVAL_SECS, 30);
+    let primary = venue_ctx().await.client_primary.to_string();
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_account(
+        &primary,
+        &[400],
+        client_primary_bytes(&[token_row(USDC_TOKEN_ID, 1_000_000)]),
+    );
+    let (mut client, mut rx, _cache) = test_client(rpc.clone());
+    client.connect().await.expect("connect");
+    assert_eq!(account_states(&drain(&mut rx)).len(), 1);
+
+    let period = Duration::from_secs(ACCOUNT_STATE_INTERVAL_SECS);
+    for _ in 0..2 {
+        assert!(
+            tokio::time::timeout(period - Duration::from_secs(1), rx.recv())
+                .await
+                .is_err(),
+            "no read before the period"
+        );
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("a read at the period")
+            .expect("open channel");
+        assert!(matches!(event, ExecutionEvent::Account(_)), "{event:?}");
+    }
+    let primary_reads = rpc
+        .account_calls()
+        .iter()
+        .filter(|(p, _)| *p == primary)
+        .count();
+    assert_eq!(primary_reads, 3);
+}
+
+#[tokio::test]
+async fn start_is_sync_and_stop_dispose_are_idempotent() {
+    let (mut client, _rx, _cache) = test_client(Arc::new(ScriptedRpc::mainnet()));
+    client.start().unwrap();
+    client.stop().unwrap();
+    client.stop().unwrap();
+    client.dispose().unwrap();
+
+    client.start().unwrap();
+    client.connect().await.expect("connect");
+    assert!(client.is_connected());
+    assert_eq!(client.task_count(), 1);
+    client.stop().unwrap();
+    assert!(!client.is_connected());
+    assert_eq!(client.task_count(), 0);
+    client.stop().unwrap();
+    client.dispose().unwrap();
+    client.dispose().unwrap();
+    assert_eq!(client.task_count(), 0);
+
+    // A disconnect, then a reconnect re-arms the account task.
+    client.start().unwrap();
+    client.connect().await.expect("reconnect");
+    assert_eq!(client.task_count(), 1);
+    client.disconnect().await.unwrap();
+    client.disconnect().await.unwrap();
+    assert!(!client.is_connected());
+    assert_eq!(client.task_count(), 0);
+    client.connect().await.expect("reconnect");
+    assert!(client.is_connected());
+    assert_eq!(client.task_count(), 1);
+}
+
+#[tokio::test]
+async fn account_task_is_tracked_and_dispose_empties_registry() {
+    let (mut client, _rx, _cache) = test_client(Arc::new(ScriptedRpc::mainnet()));
+    client.connect().await.expect("connect");
+    assert_eq!(client.task_count(), 1);
+    let handles = client.task_abort_handles();
+    assert_eq!(handles.len(), 1);
+    assert!(!handles[0].is_finished());
+
+    client.dispose().unwrap();
+    assert_eq!(client.task_count(), 0);
+    assert!(!client.is_connected());
+    eventually(|| handles.iter().all(AbortHandle::is_finished)).await;
+}
+
+#[tokio::test]
+async fn client_debug_never_shows_key_bytes() {
+    let key = signing_key();
+    let seed = key.to_bytes();
+    let secrets = [
+        format!("{seed:?}"),
+        "7, 7, 7".to_string(),
+        hex::encode(seed),
+        bs58::encode(seed).into_string(),
+        bs58::encode(key.to_keypair_bytes()).into_string(),
+        base64::engine::general_purpose::STANDARD.encode(seed),
+    ];
+    let (mut client, _rx, _cache) = test_client(Arc::new(ScriptedRpc::mainnet()));
+    let before = format!("{client:?}");
+    client.connect().await.expect("connect");
+    let after = format!("{client:?}");
+    assert!(after.contains(&signer_pubkey(&key).to_string()), "{after}");
+    for shown in [&before, &after] {
+        assert!(shown.contains("DERIVERSE-001"), "{shown}");
+        for secret in &secrets {
+            assert!(!shown.contains(secret.as_str()), "{shown}");
+        }
+    }
+}
+
+// ── Client: submit_order, submit_order_list (spec §1.4, §1.9) ──
+
+fn exec_client_id() -> NtClientId {
+    NtClientId::from("DERIVERSE")
+}
+
+fn strategy_id() -> StrategyId {
+    StrategyId::from("S-001")
+}
+
+/// Instrument 0's NT id, as `connect` builds it.
+async fn spot_id() -> InstrumentId {
+    let ctx = venue_ctx().await;
+    instrument_from_meta(&ctx.dir.instruments[&0], &ctx.dir, UnixNanos::default())
+        .expect("spot instrument")
+        .0
+}
+
+/// A started, connected client over `rpc`. No ClientPrimary account is
+/// scripted unless the caller set one, so connect emits no `AccountState`.
+async fn connected(
+    rpc: Arc<ScriptedRpc>,
+) -> (
+    DeriverseExecutionClient,
+    UnboundedReceiver<ExecutionEvent>,
+    Rc<RefCell<Cache>>,
+) {
+    let (mut client, mut rx, cache) = test_client(rpc);
+    client.connect().await.expect("connect");
+    drain(&mut rx);
+    (client, rx, cache)
+}
+
+struct Flags {
+    post_only: bool,
+    reduce_only: bool,
+    quote_quantity: bool,
+}
+
+const NO_FLAGS: Flags = Flags {
+    post_only: false,
+    reduce_only: false,
+    quote_quantity: false,
+};
+
+const PX: &str = "76.720000000";
+
+fn qty() -> Quantity {
+    Quantity::from("0.100000000")
+}
+
+fn limit(
+    id: &str,
+    instrument_id: InstrumentId,
+    side: OrderSide,
+    qty: Quantity,
+    tif: TimeInForce,
+    f: Flags,
+) -> OrderAny {
+    limit_at(id, instrument_id, side, qty, Price::from(PX), tif, f)
+}
+
+fn limit_at(
+    id: &str,
+    instrument_id: InstrumentId,
+    side: OrderSide,
+    qty: Quantity,
+    price: Price,
+    tif: TimeInForce,
+    f: Flags,
+) -> OrderAny {
+    // 2100-01-01: GTD needs an expiry.
+    let expire_time = (tif == TimeInForce::Gtd).then(|| UnixNanos::from(4_102_444_800_000_000_000));
+    OrderAny::Limit(LimitOrder::new(
+        trader_id(),
+        strategy_id(),
+        instrument_id,
+        ClientOrderId::from(id),
+        side,
+        qty,
+        price,
+        tif,
+        expire_time,
+        f.post_only,
+        f.reduce_only,
+        f.quote_quantity,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+    ))
+}
+
+fn market(
+    id: &str,
+    instrument_id: InstrumentId,
+    side: OrderSide,
+    qty: Quantity,
+    tif: TimeInForce,
+) -> OrderAny {
+    OrderAny::Market(MarketOrder::new(
+        trader_id(),
+        strategy_id(),
+        instrument_id,
+        ClientOrderId::from(id),
+        side,
+        qty,
+        tif,
+        UUID4::new(),
+        UnixNanos::default(),
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ))
+}
+
+fn stop_market(id: &str, instrument_id: InstrumentId) -> OrderAny {
+    OrderAny::StopMarket(StopMarketOrder::new(
+        trader_id(),
+        strategy_id(),
+        instrument_id,
+        ClientOrderId::from(id),
+        OrderSide::Buy,
+        qty(),
+        Price::from("80.000000000"),
+        TriggerType::Default,
+        TimeInForce::Ioc,
+        None,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+    ))
+}
+
+fn perp_instrument(id: InstrumentId) -> InstrumentAny {
+    InstrumentAny::CryptoPerpetual(CryptoPerpetual::new(
+        id,
+        Symbol::from("SOL-PERP"),
+        Currency::SOL(),
+        Currency::USDC(),
+        Currency::USDC(),
+        false,
+        9,
+        9,
+        Price::from("0.000000001"),
+        Quantity::from("0.000000001"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        UnixNanos::default(),
+        UnixNanos::default(),
+    ))
+}
+
+/// Cache `order`, then submit it.
+fn submit(client: &DeriverseExecutionClient, cache: &Rc<RefCell<Cache>>, order: &OrderAny) {
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, Some(exec_client_id()), false)
+        .expect("cache order");
+    client
+        .submit_order(SubmitOrder::from_order(
+            order,
+            trader_id(),
+            Some(exec_client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+        ))
+        .expect("submit_order is Ok");
+}
+
+/// The order events of `rx`: waits (2 s at most) for `n`, then takes any
+/// already queued after them.
+async fn order_events(rx: &mut UnboundedReceiver<ExecutionEvent>, n: usize) -> Vec<OrderEventAny> {
+    let mut v = Vec::new();
+    while v.len() < n {
+        let e = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{n} order events within 2 s, got {v:?}"))
+            .expect("open channel");
+        if let ExecutionEvent::Order(o) = e {
+            v.push(o);
+        }
+    }
+    v.extend(drained_orders(rx));
+    v
+}
+
+/// `events` is exactly `[Submitted, Rejected(due_post_only = false)]` of
+/// `cid`; the reject reason.
+fn rejected_reason(events: &[OrderEventAny], cid: ClientOrderId) -> String {
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(
+        matches!(&events[0], OrderEventAny::Submitted(s) if s.client_order_id == cid),
+        "{events:?}"
+    );
+    let OrderEventAny::Rejected(r) = &events[1] else {
+        panic!("expected Rejected, got {events:?}");
+    };
+    assert_eq!((r.client_order_id, r.due_post_only), (cid, false));
+    r.reason.to_string()
+}
+
+fn assert_nothing_sent(rpc: &ScriptedRpc) {
+    assert_eq!(
+        (
+            rpc.calls(Method::GetLatestBlockhash),
+            rpc.calls(Method::SendTransaction)
+        ),
+        (0, 0)
+    );
+}
+
+/// The instrument-0 book reads (`get_account_info` of its account).
+fn book_reads(rpc: &ScriptedRpc) -> Vec<Option<(u64, u64)>> {
+    let instr = instr0_pubkey();
+    rpc.account_calls()
+        .into_iter()
+        .filter(|(p, _)| *p == instr)
+        .map(|(_, s)| s)
+        .collect()
+}
+
+/// The `NewSpotOrderData` of the one sent transaction, once it is sent.
+async fn the_sent_order(rpc: &ScriptedRpc) -> drv_models::instruction_data::NewSpotOrderData {
+    eventually(|| !rpc.sent().is_empty()).await;
+    let sent = rpc.sent();
+    assert_eq!(sent.len(), 1);
+    sent_new_spot_order(&sent[0])
+}
+
+#[tokio::test]
+async fn every_local_reject_row_is_submitted_then_rejected_nothing_sent() {
+    let spot = spot_id().await;
+    let perp = InstrumentId::from("SOL-PERP.DERIVERSE");
+    let unknown = InstrumentId::from("BONK-USDC.DERIVERSE");
+    let (buy, ioc) = (OrderSide::Buy, TimeInForce::Ioc);
+    let rows = [
+        (
+            limit("O-GTC", spot, buy, qty(), TimeInForce::Gtc, NO_FLAGS),
+            DERIVERSE_UNSUPPORTED_ORDER_TYPE,
+        ),
+        (
+            limit("O-FOK", spot, buy, qty(), TimeInForce::Fok, NO_FLAGS),
+            DERIVERSE_UNSUPPORTED_ORDER_TYPE,
+        ),
+        (
+            limit("O-GTD", spot, buy, qty(), TimeInForce::Gtd, NO_FLAGS),
+            DERIVERSE_UNSUPPORTED_ORDER_TYPE,
+        ),
+        (
+            market("O-MFOK", spot, buy, qty(), TimeInForce::Fok),
+            DERIVERSE_UNSUPPORTED_ORDER_TYPE,
+        ),
+        (
+            stop_market("O-STOP", spot),
+            DERIVERSE_UNSUPPORTED_ORDER_TYPE,
+        ),
+        (
+            limit(
+                "O-QUOTE",
+                spot,
+                buy,
+                qty(),
+                ioc,
+                Flags {
+                    quote_quantity: true,
+                    ..NO_FLAGS
+                },
+            ),
+            DERIVERSE_UNSUPPORTED_ORDER_TYPE,
+        ),
+        (
+            limit(
+                "O-POST",
+                spot,
+                buy,
+                qty(),
+                ioc,
+                Flags {
+                    post_only: true,
+                    ..NO_FLAGS
+                },
+            ),
+            DERIVERSE_NO_POSTONLY,
+        ),
+        (
+            limit(
+                "O-REDUCE",
+                spot,
+                OrderSide::Sell,
+                qty(),
+                ioc,
+                Flags {
+                    reduce_only: true,
+                    ..NO_FLAGS
+                },
+            ),
+            DERIVERSE_NO_REDUCEONLY,
+        ),
+        (
+            limit("O-PERP", perp, buy, qty(), ioc, NO_FLAGS),
+            DERIVERSE_PERP_UNAVAILABLE,
+        ),
+        (
+            limit("O-UNKNOWN", unknown, buy, qty(), ioc, NO_FLAGS),
+            DERIVERSE_UNKNOWN_INSTRUMENT,
+        ),
+    ];
+
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    cache
+        .borrow_mut()
+        .add_instrument(perp_instrument(perp))
+        .expect("perp instrument");
+    let reads = rpc.account_calls().len();
+    for (order, reason) in &rows {
+        submit(&client, &cache, order);
+        let events = order_events(&mut rx, 2).await;
+        assert_eq!(
+            rejected_reason(&events, order.client_order_id()),
+            *reason,
+            "{}",
+            order.client_order_id()
+        );
+    }
+    assert_eq!(client.in_flight(), 0);
+    assert_eq!(client.task_count(), 1, "the account-state interval only");
+
+    // Not connected.
+    let (offline, mut rx, cache) = test_client(rpc.clone());
+    let order = limit("O-OFFLINE", spot, buy, qty(), ioc, NO_FLAGS);
+    submit(&offline, &cache, &order);
+    assert_eq!(
+        rejected_reason(&order_events(&mut rx, 2).await, order.client_order_id()),
+        DERIVERSE_NOT_CONNECTED
+    );
+    assert_eq!((offline.in_flight(), offline.task_count()), (0, 0));
+
+    assert_nothing_sent(&rpc);
+    assert_eq!(rpc.account_calls().len(), reads, "no RPC read either");
+}
+
+#[tokio::test]
+async fn submit_order_list_rejects_each_order_nothing_sent() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    let reads = rpc.account_calls().len();
+    let orders = [
+        limit(
+            "L-1",
+            spot,
+            OrderSide::Buy,
+            qty(),
+            TimeInForce::Ioc,
+            NO_FLAGS,
+        ),
+        market("L-2", spot, OrderSide::Sell, qty(), TimeInForce::Ioc),
+    ];
+    for order in &orders {
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(exec_client_id()), false)
+            .expect("cache order");
+    }
+    let list = OrderList::new(
+        OrderListId::from("OL-1"),
+        spot,
+        strategy_id(),
+        orders.iter().map(Order::client_order_id).collect(),
+        UnixNanos::default(),
+    );
+    client
+        .submit_order_list(SubmitOrderList::new(
+            trader_id(),
+            Some(exec_client_id()),
+            strategy_id(),
+            list,
+            orders.iter().map(|o| o.init_event().clone()).collect(),
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("submit_order_list is Ok");
+
+    let events = order_events(&mut rx, 4).await;
+    assert_eq!(events.len(), 4, "{events:?}");
+    for (pair, order) in events.chunks(2).zip(&orders) {
+        assert_eq!(
+            rejected_reason(pair, order.client_order_id()),
+            DERIVERSE_UNSUPPORTED_ORDER_TYPE
+        );
+    }
+    assert_nothing_sent(&rpc);
+    assert_eq!(rpc.account_calls().len(), reads);
+    assert_eq!((client.in_flight(), client.task_count()), (0, 1));
+}
+
+#[tokio::test]
+async fn sub_precision_qty_rejected_before_any_rpc() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet_6dp());
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    let reads = rpc.account_calls().len();
+    // 4e-7 at 6 asset decimals is 0.4 raw: rounds to 0 (Invariant 13).
+    let q = Quantity::new(4e-7, 7);
+    for order in [
+        limit(
+            "O-LIMIT",
+            spot,
+            OrderSide::Buy,
+            q,
+            TimeInForce::Ioc,
+            NO_FLAGS,
+        ),
+        market("O-MARKET", spot, OrderSide::Buy, q, TimeInForce::Ioc),
+    ] {
+        submit(&client, &cache, &order);
+        assert_eq!(
+            rejected_reason(&order_events(&mut rx, 2).await, order.client_order_id()),
+            DERIVERSE_QTY_ZERO_RAW
+        );
+    }
+    assert_nothing_sent(&rpc);
+    assert_eq!(rpc.account_calls().len(), reads, "MARKET reads no book");
+    assert_eq!(client.in_flight(), 0);
+}
+
+#[tokio::test]
+async fn half_raw_unit_rounds_up_and_is_sent() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet_6dp());
+    let (client, _rx, cache) = connected(rpc.clone()).await;
+    capture_logs();
+    // 5e-7 at 6 asset decimals is 0.5 raw: rounds to 1.
+    let order = limit(
+        "O-HALF",
+        spot,
+        OrderSide::Buy,
+        Quantity::new(5e-7, 7),
+        TimeInForce::Ioc,
+        NO_FLAGS,
+    );
+    submit(&client, &cache, &order);
+    let d = the_sent_order(&rpc).await;
+    assert_eq!(
+        (d.tag, d.ioc, d.order_type, d.side, d.instr_id.0),
+        (12, 1, 0, 0, 0)
+    );
+    assert_eq!(
+        (d.price, d.amount.value, d.edge_price),
+        (76_720_000_000, 1, 0)
+    );
+
+    // The line the live rungs record, logged before the send.
+    let signature = tx_signature(&rpc.sent()[0]);
+    let line =
+        format!("deriverse tx: client_order_id=O-HALF signature={signature} lvbh={BLOCKHASH_LVBH}");
+    assert!(
+        captured_logs()
+            .iter()
+            .any(|(level, msg)| *level == log::Level::Info && *msg == line),
+        "{line}"
+    );
+}
+
+#[tokio::test]
+async fn market_one_sided_book_is_no_quote_nothing_sent() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    // A BUY needs an ask, a SELL a bid.
+    for (id, side, bid, ask) in [
+        ("O-BUY", OrderSide::Buy, 76_700_000_000, 0),
+        ("O-SELL", OrderSide::Sell, 0, 76_800_000_000),
+    ] {
+        rpc.set_account(&instr0_pubkey(), &[500], instr_snapshot_with_tob(bid, ask));
+        let order = market(id, spot, side, qty(), TimeInForce::Ioc);
+        submit(&client, &cache, &order);
+        assert_eq!(
+            rejected_reason(&order_events(&mut rx, 2).await, order.client_order_id()),
+            DERIVERSE_NO_QUOTE
+        );
+    }
+    let slice = Some((0, INSTR_SNAPSHOT_LEN as u64));
+    assert_eq!(book_reads(&rpc), [slice, slice]);
+    assert_nothing_sent(&rpc);
+    assert_eq!(client.in_flight(), 0);
+}
+
+#[tokio::test]
+async fn market_tob_read_failure_is_submit_error_nothing_sent() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    let prefix = format!("{DERIVERSE_SUBMIT_ERROR}: ");
+
+    // The read fails.
+    rpc.set_account_info_failure(&instr0_pubkey(), true);
+    let order = market("O-READ", spot, OrderSide::Buy, qty(), TimeInForce::Ioc);
+    submit(&client, &cache, &order);
+    let reason = rejected_reason(&order_events(&mut rx, 2).await, order.client_order_id());
+    assert!(reason.starts_with(&prefix), "{reason}");
+    assert!(
+        reason.contains("scripted getAccountInfo failure"),
+        "{reason}"
+    );
+
+    // The account does not decode as an instrument.
+    rpc.set_account_info_failure(&instr0_pubkey(), false);
+    rpc.set_account(&instr0_pubkey(), &[500], vec![0u8; INSTR_SNAPSHOT_LEN]);
+    let order = market("O-DECODE", spot, OrderSide::Buy, qty(), TimeInForce::Ioc);
+    submit(&client, &cache, &order);
+    let reason = rejected_reason(&order_events(&mut rx, 2).await, order.client_order_id());
+    assert!(reason.starts_with(&prefix), "{reason}");
+
+    assert_eq!(book_reads(&rpc).len(), 2);
+    assert_nothing_sent(&rpc);
+    assert_eq!(client.in_flight(), 0);
+}
+
+const BID: i64 = 76_717_442_637;
+const ASK: i64 = 76_720_000_001;
+
+#[tokio::test]
+async fn market_buy_sends_p_mkt_as_ioc_limit_edge_zero() {
+    let bps = DeriverseExecClientConfig::default().market_slippage_bps;
+    assert_eq!(bps, 50);
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_account(&instr0_pubkey(), &[500], instr_snapshot_with_tob(BID, ASK));
+    let (client, _rx, cache) = connected(rpc.clone()).await;
+    let order = market(
+        "O-MKT",
+        spot,
+        OrderSide::Buy,
+        Quantity::from("0.064514173"),
+        TimeInForce::Ioc,
+    );
+    submit(&client, &cache, &order);
+    let d = the_sent_order(&rpc).await;
+
+    // ⌈ask·(10 000 + b) / 10 000⌉ = −⌊−ask·(10 000 + b) / 10 000⌋.
+    let p_mkt = -(-(i128::from(ASK) * (10_000 + i128::from(bps)))).div_euclid(10_000);
+    assert_eq!(p_mkt, 77_103_600_002);
+    assert_eq!(i128::from(d.price), p_mkt);
+    assert_eq!((d.ioc, d.order_type, d.edge_price, d.side), (1, 0, 0, 0));
+    assert_eq!(d.amount.value, 64_514_173);
+    assert_eq!(book_reads(&rpc), [Some((0, INSTR_SNAPSHOT_LEN as u64))]);
+}
+
+#[tokio::test]
+async fn market_gtc_is_sent_as_ioc() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_account(&instr0_pubkey(), &[500], instr_snapshot_with_tob(BID, ASK));
+    let (client, _rx, cache) = connected(rpc.clone()).await;
+    let order = market("O-GTC", spot, OrderSide::Sell, qty(), TimeInForce::Gtc);
+    submit(&client, &cache, &order);
+    let d = the_sent_order(&rpc).await;
+
+    // ⌊bid·(10 000 − 50) / 10 000⌋.
+    assert_eq!(
+        i128::from(d.price),
+        (i128::from(BID) * 9_950).div_euclid(10_000)
+    );
+    assert_eq!(d.price, 76_333_855_423);
+    assert_eq!((d.ioc, d.order_type, d.edge_price, d.side), (1, 0, 0, 1));
+    assert_eq!(d.amount.value, 100_000_000);
+}
+
+#[tokio::test]
+async fn blockhash_failure_is_submit_error_no_ledger_entry() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.fail_blockhash();
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    let order = limit(
+        "O-HASH",
+        spot,
+        OrderSide::Buy,
+        qty(),
+        TimeInForce::Ioc,
+        NO_FLAGS,
+    );
+    submit(&client, &cache, &order);
+    let reason = rejected_reason(&order_events(&mut rx, 2).await, order.client_order_id());
+    assert!(
+        reason.starts_with(&format!("{DERIVERSE_SUBMIT_ERROR}: ")),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("scripted getLatestBlockhash failure"),
+        "{reason}"
+    );
+    assert_eq!(client.in_flight(), 0);
+    assert_eq!(rpc.calls(Method::GetLatestBlockhash), 1);
+    assert_eq!(rpc.calls(Method::SendTransaction), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn identical_in_flight_order_is_submit_error_nothing_sent() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_send_scripts(vec![pending_script()]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    submit(&client, &cache, &ioc_buy("O-FIRST", spot, qty()));
+    eventually(|| rpc.calls(Method::GetSignatureStatus) == 1).await;
+    drain(&mut rx);
+    let signature = tx_signature(&rpc.sent()[0]);
+
+    // Same instrument, side, price and quantity: the same signed bytes.
+    let second = ioc_buy("O-SECOND", spot, qty());
+    submit(&client, &cache, &second);
+    assert_eq!(
+        rejected_reason(&order_events(&mut rx, 2).await, second.client_order_id()),
+        format!("{DERIVERSE_SUBMIT_ERROR}: transaction identical to O-FIRST's ({signature})")
+    );
+    assert_eq!(rpc.calls(Method::SendTransaction), 1);
+    assert_eq!(client.in_flight(), 1, "the first order's entry only");
+}
+
+#[tokio::test]
+async fn identical_order_after_done_is_submit_error_nothing_sent() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_send_scripts(vec![SendScript::confirmed(
+        TX_SLOT,
+        program_data_lines(&[bytemuck::bytes_of(&place_report(100_000_000))]),
+    )]);
+    let (mut client, mut rx, cache) = connected(rpc.clone()).await;
+    submit(&client, &cache, &ioc_buy("O-DONE", spot, qty()));
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [
+            ("Submitted", None),
+            ("Accepted", vid(VID)),
+            ("Canceled", vid(VID))
+        ]
+    );
+    let signature = tx_signature(&rpc.sent()[0]);
+
+    // Inside the first's blockhash window: the same signed bytes.
+    let second = ioc_buy("O-AGAIN", spot, qty());
+    submit(&client, &cache, &second);
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(
+        rpc.calls(Method::SendTransaction),
+        1,
+        "nothing sent for O-AGAIN"
+    );
+    assert_eq!(
+        rejected_reason(&events, second.client_order_id()),
+        format!("{DERIVERSE_SUBMIT_ERROR}: transaction identical to O-DONE's ({signature})")
+    );
+
+    // The terminal entry is not re-polled.
+    let polls = rpc.status_calls(&signature);
+    client.disconnect().await.unwrap();
+    client.connect().await.expect("reconnect");
+    let after = settled(&client, &mut rx).await;
+    assert!(after.is_empty(), "{after:?}");
+    assert_eq!(rpc.status_calls(&signature), polls);
+}
+
+#[tokio::test]
+async fn identical_order_admitted_again_once_a_height_read_passes_the_terminal_lvbh() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let done = SendScript::confirmed(
+        TX_SLOT,
+        program_data_lines(&[bytemuck::bytes_of(&place_report(100_000_000))]),
+    );
+    // Send 1's expiry proof reads block height BLOCKHASH_LVBH + 1, past the
+    // lvbh of every send here (one scripted blockhash).
+    rpc.set_send_scripts(vec![done.clone(), SendScript::expires(), done]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    let done_shape = [
+        ("Submitted", None),
+        ("Accepted", vid(VID)),
+        ("Canceled", vid(VID)),
+    ];
+    submit(&client, &cache, &ioc_buy("O-DONE", spot, qty()));
+    assert_eq!(shape(&settled(&client, &mut rx).await), done_shape);
+    // Distinct quantity: identical orders sign identical transactions.
+    submit(
+        &client,
+        &cache,
+        &ioc_buy("O-EXP", spot, Quantity::from("0.200000000")),
+    );
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [("Submitted", None), ("Canceled", None)]
+    );
+
+    submit(&client, &cache, &ioc_buy("O-AGAIN", spot, qty()));
+    assert_eq!(shape(&settled(&client, &mut rx).await), done_shape);
+    let sent = rpc.sent();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[2], sent[0], "O-DONE's signed bytes, sent again");
+}
+
+#[tokio::test]
+async fn definitive_send_reject_is_rejected_verbatim() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let verbatim = "Transaction simulation failed: Error processing Instruction 2: \
+                    custom program error: 0x83";
+    rpc.push_send(Err(SendError::Definitive {
+        reason: verbatim.to_string(),
+        err: None,
+    }));
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    let order = limit(
+        "O-DEF",
+        spot,
+        OrderSide::Buy,
+        qty(),
+        TimeInForce::Ioc,
+        NO_FLAGS,
+    );
+    submit(&client, &cache, &order);
+    assert_eq!(
+        rejected_reason(&order_events(&mut rx, 2).await, order.client_order_id()),
+        verbatim
+    );
+    assert_eq!(client.in_flight(), 0, "terminal");
+    assert_eq!(rpc.calls(Method::SendTransaction), 1);
+    assert_eq!(rpc.calls(Method::GetSignatureStatus), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_tx_is_canceled_without_venue_id_and_pruned() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    // The epoch script crosses lvbh on its second answer; the ledger read
+    // is absent one slot short of slot_A + 512 (no proof), then at it.
+    let mut script = SendScript::expires();
+    script.epoch = Seq::of([(SLOT_A, BLOCKHASH_LVBH), (SLOT_A, BLOCKHASH_LVBH + 1)]);
+    script.searched = Seq::of([
+        (SLOT_A + ROOTING_MARGIN_SLOTS - 1, None),
+        (SLOT_A + ROOTING_MARGIN_SLOTS, None),
+    ]);
+    rpc.set_send_scripts(vec![script]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    let order = limit(
+        "O-EXP",
+        spot,
+        OrderSide::Buy,
+        qty(),
+        TimeInForce::Ioc,
+        NO_FLAGS,
+    );
+    submit(&client, &cache, &order);
+
+    let events = order_events(&mut rx, 2).await;
+    assert_canceled_without_venue_id(&events, order.client_order_id());
+    assert_eq!(client.in_flight(), 0, "pruned");
+    assert_eq!(rpc.calls(Method::GetEpochInfo), 2);
+    assert_eq!(rpc.calls(Method::GetSignatureStatusSearched), 2);
+    assert_eq!(rpc.calls(Method::GetTransaction), 0);
+}
+
+#[tokio::test]
+async fn confirmed_program_error_is_rejected_never_accepted() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    // The logs hold a place and fills; the on-chain error wins.
+    rpc.set_send_scripts(vec![SendScript::confirmed_err(
+        TX_SLOT,
+        fixture_logs("tx_2m7vZAmp"),
+        Some(instruction_error(2, 131)),
+    )]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    let order = limit(
+        "O-PROG",
+        spot,
+        OrderSide::Buy,
+        qty(),
+        TimeInForce::Ioc,
+        NO_FLAGS,
+    );
+    submit(&client, &cache, &order);
+    assert_eq!(
+        rejected_reason(&order_events(&mut rx, 2).await, order.client_order_id()),
+        format!(r#"{DERIVERSE_PROGRAM_ERROR}: {{"InstructionError":[2,{{"Custom":131}}]}}"#)
+    );
+    assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+/// The live rung-A preflight reject (`fixtures/send_reject_o3yEiKuD.json`):
+/// NoTradeIOC (210) raised by instruction 2, the spot order.
+fn no_trade_ioc_fixture() -> serde_json::Value {
+    serde_json::from_str(include_str!("fixtures/send_reject_o3yEiKuD.json")).expect("fixture")
+}
+
+/// `{"InstructionError":[index,{"Custom":code}]}`.
+fn instruction_error(index: u8, code: u32) -> serde_json::Value {
+    serde_json::json!({"InstructionError": [index, {"Custom": code}]})
+}
+
+/// The order events of one LIMIT IOC BUY `id` whose send answers `send` and
+/// whose confirm script is `script`; asserts the ledger entry is terminal.
+async fn ioc_outcome(
+    id: &str,
+    send: Result<(), SendError>,
+    script: SendScript,
+) -> (Vec<OrderEventAny>, ClientOrderId) {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.push_send(send);
+    rpc.set_send_scripts(vec![script]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    let order = ioc_buy(id, spot, qty());
+    submit(&client, &cache, &order);
+    let events = order_events(&mut rx, 2).await;
+    assert_eq!(client.in_flight(), 0, "terminal");
+    (events, order.client_order_id())
+}
+
+/// `events` is exactly `[Submitted, Canceled(venue_order_id None)]` of `cid`.
+fn assert_canceled_without_venue_id(events: &[OrderEventAny], cid: ClientOrderId) {
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(
+        matches!(&events[0], OrderEventAny::Submitted(s) if s.client_order_id == cid),
+        "{events:?}"
+    );
+    let OrderEventAny::Canceled(c) = &events[1] else {
+        panic!("expected Canceled, got {events:?}");
+    };
+    assert_eq!((c.client_order_id, c.venue_order_id), (cid, None));
+}
+
+#[tokio::test]
+async fn no_trade_ioc_preflight_reject_is_canceled_without_venue_id() {
+    let send = Err(definitive_reject(&no_trade_ioc_fixture()["error"]));
+    let (events, cid) = ioc_outcome("O-NTI-PRE", send, SendScript::default()).await;
+    assert_canceled_without_venue_id(&events, cid);
+}
+
+#[tokio::test]
+async fn no_trade_ioc_confirmed_is_canceled_without_venue_id() {
+    let logs = no_trade_ioc_fixture()["error"]["data"]["logs"]
+        .as_array()
+        .expect("logs")
+        .iter()
+        .map(|l| l.as_str().expect("log line").to_string())
+        .collect();
+    let script = SendScript::confirmed_err(TX_SLOT, logs, Some(instruction_error(2, 210)));
+    let (events, cid) = ioc_outcome("O-NTI-CONF", Ok(()), script).await;
+    assert_canceled_without_venue_id(&events, cid);
+}
+
+/// Code 210 from another instruction (index 1: ComputeBudget; index 3: none
+/// of ours), or another code from the spot order, keeps its reject row.
+#[tokio::test]
+async fn other_instruction_or_code_is_not_no_trade_ioc() {
+    for (id, index, code) in [("O-PRE-1", 1, 210), ("O-PRE-131", 2, 131)] {
+        let verbatim = format!(
+            "Transaction simulation failed: Error processing Instruction {index}: \
+             custom program error: {code:#x}"
+        );
+        let send = Err(SendError::Definitive {
+            reason: verbatim.clone(),
+            err: Some(instruction_error(index, code)),
+        });
+        let (events, cid) = ioc_outcome(id, send, SendScript::default()).await;
+        assert_eq!(rejected_reason(&events, cid), verbatim, "{id}");
+    }
+    for (id, index) in [("O-CONF-1", 1), ("O-CONF-3", 3)] {
+        let err = instruction_error(index, 210);
+        let script = SendScript::confirmed_err(TX_SLOT, vec![], Some(err.clone()));
+        let (events, cid) = ioc_outcome(id, Ok(()), script).await;
+        assert_eq!(
+            rejected_reason(&events, cid),
+            format!("{DERIVERSE_PROGRAM_ERROR}: {err}"),
+            "{id}"
+        );
+    }
+}
+
+// ── Client: IOC outcomes, transport failure, post-confirm account state (spec §1.8, §1.9) ──
+
+/// `P.order_id` of the synthetic place report.
+const VID: i64 = 700;
+
+fn vid(order_id: i64) -> Option<VenueOrderId> {
+    Some(VenueOrderId::new(order_id.to_string()))
+}
+
+fn place_report(qty_raw: i64) -> SpotPlaceOrderReport {
+    SpotPlaceOrderReport {
+        tag: log_type::SPOT_PLACE_ORDER,
+        ioc: 1,
+        client_id: ClientId(65),
+        order_id: VID,
+        qty: qty_raw,
+        price: 76_720_000_000,
+        seq_no: 10,
+        ..Default::default()
+    }
+}
+
+/// A fill against resting order 690 of client 13 at 76.72.
+fn fill_report(qty_raw: i64, seq_no: i64) -> SpotFillOrderReport {
+    SpotFillOrderReport {
+        tag: log_type::SPOT_FILL_ORDER,
+        side: 1,
+        client_id: ClientId(13),
+        order_id: 690,
+        qty: qty_raw,
+        price: 76_720_000_000,
+        seq_no,
+        ..Default::default()
+    }
+}
+
+fn fees_report(fees: i64) -> SpotFeesReport {
+    SpotFeesReport {
+        tag: log_type::SPOT_FEES,
+        fees,
+        seq_no: 99,
+        ..Default::default()
+    }
+}
+
+fn new_order_report(qty_raw: i64) -> SpotNewOrderReport {
+    SpotNewOrderReport {
+        tag: log_type::SPOT_NEW_ORDER,
+        qty: qty_raw,
+        seq_no: 12,
+        ..Default::default()
+    }
+}
+
+/// `(kind, venue_order_id)` per event.
+fn shape(events: &[OrderEventAny]) -> Vec<(&'static str, Option<VenueOrderId>)> {
+    events
+        .iter()
+        .map(|e| {
+            let kind = match e {
+                OrderEventAny::Submitted(_) => "Submitted",
+                OrderEventAny::Accepted(_) => "Accepted",
+                OrderEventAny::Filled(_) => "Filled",
+                OrderEventAny::Canceled(_) => "Canceled",
+                OrderEventAny::Rejected(_) => "Rejected",
+                _ => "other",
+            };
+            (kind, e.venue_order_id())
+        })
+        .collect()
+}
+
+/// `(trade_id, last_qty, last_px, commission, liquidity_side, currency)`
+/// of one `OrderFilled`, as displayed.
+type FillShown = (String, String, String, String, LiquiditySide, String);
+
+/// A taker fill in USDC.
+fn taker_usdc(trade_id: &str, qty: &str, px: &str, commission: &str) -> FillShown {
+    (
+        trade_id.to_string(),
+        qty.to_string(),
+        px.to_string(),
+        commission.to_string(),
+        LiquiditySide::Taker,
+        "USDC".to_string(),
+    )
+}
+
+fn fills_shown(events: &[OrderEventAny]) -> Vec<FillShown> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            OrderEventAny::Filled(f) => Some((
+                f.trade_id.to_string(),
+                f.last_qty.to_string(),
+                f.last_px.to_string(),
+                f.commission.map(|c| c.to_string()).unwrap_or_default(),
+                f.liquidity_side,
+                f.currency.code.to_string(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every order event in `rx` once the submit tasks have finished (the
+/// account-state interval task remains).
+async fn settled(
+    client: &DeriverseExecutionClient,
+    rx: &mut UnboundedReceiver<ExecutionEvent>,
+) -> Vec<OrderEventAny> {
+    eventually(|| client.task_count() == 1).await;
+    drained_orders(rx)
+}
+
+fn ioc_buy(id: &str, spot: InstrumentId, qty: Quantity) -> OrderAny {
+    limit(id, spot, OrderSide::Buy, qty, TimeInForce::Ioc, NO_FLAGS)
+}
+
+#[tokio::test]
+async fn ioc_place_only_emits_accepted_then_canceled() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_send_scripts(vec![SendScript::confirmed(
+        TX_SLOT,
+        program_data_lines(&[bytemuck::bytes_of(&place_report(100_000_000))]),
+    )]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    submit(&client, &cache, &ioc_buy("O-PLACE", spot, qty()));
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [
+            ("Submitted", None),
+            ("Accepted", vid(VID)),
+            ("Canceled", vid(VID))
+        ]
+    );
+    assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+#[tokio::test]
+async fn ioc_no_place_emits_canceled_without_venue_id() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_send_scripts(vec![SendScript::confirmed(
+        TX_SLOT,
+        program_data_lines(&[]),
+    )]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    submit(&client, &cache, &ioc_buy("O-NONE", spot, qty()));
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [("Submitted", None), ("Canceled", None)]
+    );
+    assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+#[tokio::test]
+async fn crossing_ioc_fixture_fills_by_position() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_send_scripts(vec![SendScript::confirmed(
+        TX_SLOT,
+        fixture_logs("tx_2m7vZAmp"),
+    )]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    let order = ioc_buy("O-CROSS", spot, Quantity::from("0.064514173"));
+    submit(&client, &cache, &order);
+    let events = settled(&client, &mut rx).await;
+    // P.order_id 17 782 742; the first fill is a resting order's, the
+    // second the pool's; both are ours by position (spec §1.5, §1.9).
+    let v = vid(17_782_742);
+    assert_eq!(
+        shape(&events),
+        [
+            ("Submitted", None),
+            ("Accepted", v),
+            ("Filled", v),
+            ("Filled", v)
+        ]
+    );
+    assert_eq!(
+        fills_shown(&events),
+        [
+            taker_usdc(
+                "0-54698712",
+                "0.060904329",
+                "76.720000000",
+                "0.00000000 USDC"
+            ),
+            taker_usdc(
+                "0-54698713",
+                "0.003609844",
+                "76.717442637",
+                "0.00024600 USDC"
+            ),
+        ]
+    );
+    for e in &events[2..] {
+        let OrderEventAny::Filled(f) = e else {
+            unreachable!()
+        };
+        assert_eq!(
+            (f.client_order_id, f.order_side),
+            (order.client_order_id(), OrderSide::Buy)
+        );
+    }
+    assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+#[tokio::test]
+async fn partial_fill_emits_cancel_after_fills() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_send_scripts(vec![SendScript::confirmed(
+        TX_SLOT,
+        program_data_lines(&[
+            bytemuck::bytes_of(&place_report(100_000_000)),
+            bytemuck::bytes_of(&fill_report(60_000_000, 11)),
+            bytemuck::bytes_of(&fees_report(300)),
+        ]),
+    )]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    submit(&client, &cache, &ioc_buy("O-PART", spot, qty()));
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(
+        shape(&events),
+        [
+            ("Submitted", None),
+            ("Accepted", vid(VID)),
+            ("Filled", vid(VID)),
+            ("Canceled", vid(VID))
+        ]
+    );
+    assert_eq!(
+        fills_shown(&events),
+        [taker_usdc(
+            "0-11",
+            "0.060000000",
+            "76.720000000",
+            "0.00030000 USDC"
+        )]
+    );
+    assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+#[tokio::test]
+async fn anomaly_rows_retain_entry_and_emit_no_terminal() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let place = place_report(100_000_000);
+    let fill = fill_report(60_000_000, 11);
+    let mut truncated =
+        program_data_lines(&[bytemuck::bytes_of(&place), bytemuck::bytes_of(&fill)]);
+    truncated.pop();
+    truncated.push(LOG_TRUNCATED.to_string());
+    rpc.set_send_scripts(vec![
+        SendScript::confirmed(
+            TX_SLOT,
+            program_data_lines(&[
+                bytemuck::bytes_of(&place),
+                bytemuck::bytes_of(&fill),
+                bytemuck::bytes_of(&new_order_report(40_000_000)),
+            ]),
+        ),
+        SendScript::confirmed(TX_SLOT, program_data_lines(&[bytemuck::bytes_of(&fill)])),
+        SendScript::confirmed(TX_SLOT, truncated),
+        SendScript::confirmed(TX_SLOT, Vec::new()),
+    ]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    capture_logs();
+    let rows = [
+        (
+            "O-NEW",
+            vec![
+                ("Submitted", None),
+                ("Accepted", vid(VID)),
+                ("Filled", vid(VID)),
+            ],
+            "SpotNewOrder after the place",
+        ),
+        (
+            "O-NOPLACE",
+            vec![("Submitted", None)],
+            "1 SpotFillOrder line(s) without a SpotPlaceOrder",
+        ),
+        (
+            "O-TRUNC",
+            vec![
+                ("Submitted", None),
+                ("Accepted", vid(VID)),
+                ("Filled", vid(VID)),
+            ],
+            "logs truncated",
+        ),
+        ("O-NOLOGS", vec![("Submitted", None)], "no log messages"),
+    ];
+    for (k, (id, expected, why)) in rows.into_iter().enumerate() {
+        // Distinct quantities: identical orders sign identical transactions.
+        let q = Quantity::new(0.1 * (k + 1) as f64, 9);
+        submit(&client, &cache, &ioc_buy(id, spot, q));
+        assert_eq!(shape(&settled(&client, &mut rx).await), expected, "{id}");
+        assert_eq!(client.in_flight(), k + 1, "{id}: retained");
+        let signature = tx_signature(&rpc.sent()[k]);
+        let errors: Vec<String> = captured_logs()
+            .into_iter()
+            .filter(|(level, msg)| *level == log::Level::Error && msg.contains(&signature))
+            .map(|(_, msg)| msg)
+            .collect();
+        assert_eq!(errors.len(), 1, "{id}: {errors:?}");
+        assert!(errors[0].contains(why), "{id}: {}", errors[0]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn transport_failure_pending_until_expiry_proven_then_canceled() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.push_send(Err(SendError::Transport("connection reset".to_string())));
+    // Poll 1: height ≤ lvbh. Poll 2: height past lvbh, the ledger read
+    // answered one slot short of slot_A + 512. Poll 3: proven.
+    let mut script = SendScript::expires();
+    script.epoch = Seq::of([(SLOT_A, BLOCKHASH_LVBH), (SLOT_A, BLOCKHASH_LVBH + 1)]);
+    script.searched = Seq::of([
+        (SLOT_A + ROOTING_MARGIN_SLOTS - 1, None),
+        (SLOT_A + ROOTING_MARGIN_SLOTS, None),
+    ]);
+    rpc.set_send_scripts(vec![script]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    submit(&client, &cache, &ioc_buy("O-TRANS", spot, qty()));
+
+    eventually(|| rpc.calls(Method::GetSignatureStatusSearched) == 1).await;
+    let pending = drained_orders(&mut rx);
+    assert_eq!(shape(&pending), [("Submitted", None)], "pending: no event");
+    assert_eq!(client.in_flight(), 1, "pending: retained");
+
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [("Canceled", None)]
+    );
+    assert_eq!(client.in_flight(), 0, "pruned");
+    assert_eq!(rpc.calls(Method::SendTransaction), 1);
+    assert_eq!(rpc.calls(Method::GetEpochInfo), 2);
+    assert_eq!(rpc.calls(Method::GetSignatureStatusSearched), 2);
+    assert_eq!(rpc.calls(Method::GetTransaction), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn transport_failure_then_lands_resolves_from_confirmation() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.push_send(Err(SendError::Transport("operation timed out".to_string())));
+    let mut script = SendScript::confirmed(TX_SLOT, fixture_logs("tx_2m7vZAmp"));
+    script.status = Seq::of([None, Some(confirmed_status(TX_SLOT, None))]);
+    rpc.set_send_scripts(vec![script]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    submit(
+        &client,
+        &cache,
+        &ioc_buy("O-LANDS", spot, Quantity::from("0.064514173")),
+    );
+    let v = vid(17_782_742);
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [
+            ("Submitted", None),
+            ("Accepted", v),
+            ("Filled", v),
+            ("Filled", v)
+        ]
+    );
+    assert_eq!(client.in_flight(), 0, "terminal");
+    assert_eq!(rpc.calls(Method::GetSignatureStatus), 2);
+    assert_eq!(rpc.calls(Method::GetTransaction), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ledger_holds_through_pending_and_prunes_on_terminal() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let mut script = SendScript::confirmed(
+        TX_SLOT,
+        program_data_lines(&[bytemuck::bytes_of(&place_report(100_000_000))]),
+    );
+    script.status = Seq::of([None, None, Some(confirmed_status(TX_SLOT, None))]);
+    rpc.set_send_scripts(vec![script]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    assert_eq!(client.in_flight(), 0);
+    submit(&client, &cache, &ioc_buy("O-LEDGER", spot, qty()));
+
+    for polls in 1..=2 {
+        eventually(|| rpc.calls(Method::GetSignatureStatus) == polls).await;
+        assert_eq!(
+            client.in_flight(),
+            1,
+            "pending after poll {polls}: retained"
+        );
+    }
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [
+            ("Submitted", None),
+            ("Accepted", vid(VID)),
+            ("Canceled", vid(VID))
+        ]
+    );
+    assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+#[tokio::test]
+async fn one_outcome_shares_the_response_arrival_ts() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_send_scripts(vec![SendScript::confirmed(
+        TX_SLOT,
+        fixture_logs("tx_2m7vZAmp"),
+    )]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    submit(
+        &client,
+        &cache,
+        &ioc_buy("O-TS", spot, Quantity::from("0.064514173")),
+    );
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(events.len(), 4, "{events:?}");
+    let outcome: Vec<UnixNanos> = events[1..].iter().map(OrderEventAny::ts_event).collect();
+    assert!(outcome.iter().all(|ts| *ts == outcome[0]), "{outcome:?}");
+    let answered = rpc.answer_times(Method::GetTransaction);
+    assert_eq!(answered.len(), 1);
+    assert!(
+        outcome[0].as_u64() >= answered[0],
+        "{outcome:?} vs {answered:?}"
+    );
+}
+
+/// The reject reason of one LIMIT IOC whose send gets `Definitive(verbatim)`
+/// (no poll: the confirm script goes unread).
+async fn definitive_reject_reason(id: &str, verbatim: &str) -> String {
+    let send = Err(SendError::Definitive {
+        reason: verbatim.to_string(),
+        err: None,
+    });
+    let (events, cid) = ioc_outcome(id, send, SendScript::default()).await;
+    rejected_reason(&events, cid)
+}
+
+#[tokio::test]
+async fn oversell_132_surfaces_verbatim() {
+    let verbatim = "Transaction simulation failed: Error processing Instruction 2: \
+                    custom program error: 0x84";
+    assert_eq!(definitive_reject_reason("O-132", verbatim).await, verbatim);
+}
+
+#[tokio::test]
+async fn no_local_band_or_min_size_check() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let verbatim = "Transaction simulation failed: Error processing Instruction 2: \
+                    custom program error: 0x82";
+    for _ in 0..2 {
+        rpc.push_send(Err(SendError::Definitive {
+            reason: verbatim.to_string(),
+            err: None,
+        }));
+    }
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    let orders = [
+        // A BUY 50% through the book (1.5 × 76.72).
+        limit_at(
+            "O-BAND",
+            spot,
+            OrderSide::Buy,
+            qty(),
+            Price::from("115.080000000"),
+            TimeInForce::Ioc,
+            NO_FLAGS,
+        ),
+        // 0.001 WSOL.
+        ioc_buy("O-MIN", spot, Quantity::from("0.001000000")),
+    ];
+    for order in &orders {
+        submit(&client, &cache, order);
+        assert_eq!(
+            rejected_reason(&order_events(&mut rx, 2).await, order.client_order_id()),
+            verbatim
+        );
+    }
+    let sent: Vec<_> = rpc.sent().iter().map(|b| sent_new_spot_order(b)).collect();
+    assert_eq!(sent.len(), 2, "both reach send_transaction");
+    assert_eq!(
+        (sent[0].price, sent[0].amount.value),
+        (115_080_000_000, 100_000_000)
+    );
+    assert_eq!(
+        (sent[1].price, sent[1].amount.value),
+        (76_720_000_000, 1_000_000)
+    );
+    assert_eq!(client.in_flight(), 0);
+}
+
+#[tokio::test]
+async fn post_confirm_account_state_follows_the_order_events() {
+    let primary = venue_ctx().await.client_primary.to_string();
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_account(
+        &primary,
+        &[TX_SLOT - 5, TX_SLOT],
+        client_primary_bytes(&[token_row(USDC_TOKEN_ID, 12_340_000)]),
+    );
+    rpc.set_send_scripts(vec![SendScript::confirmed(
+        TX_SLOT,
+        fixture_logs("tx_2m7vZAmp"),
+    )]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    assert_eq!(client.last_read_slot(), TX_SLOT - 5, "connect's read");
+    submit(
+        &client,
+        &cache,
+        &ioc_buy("O-POST", spot, Quantity::from("0.064514173")),
+    );
+    eventually(|| client.task_count() == 1).await;
+    let events = drain(&mut rx);
+    let kinds: Vec<&str> = events
+        .iter()
+        .map(|e| match e {
+            ExecutionEvent::Order(o) => shape(std::slice::from_ref(o))[0].0,
+            ExecutionEvent::Account(_) => "Account",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        ["Submitted", "Accepted", "Filled", "Filled", "Account"]
+    );
+    let ExecutionEvent::Order(last_fill) = &events[3] else {
+        unreachable!()
+    };
+    let ExecutionEvent::Account(state) = &events[4] else {
+        unreachable!()
+    };
+    assert!(state.is_reported);
+    assert!(state.ts_event >= last_fill.ts_event());
+    assert_eq!(client.last_read_slot(), TX_SLOT);
+    // The read follows the confirmation.
+    let read_at = *rpc.answer_times(Method::GetAccountInfo).last().unwrap();
+    assert!(read_at >= rpc.answer_times(Method::GetTransaction)[0]);
+}
+
+#[tokio::test]
+async fn post_confirm_read_below_confirmed_slot_is_not_emitted() {
+    let primary = venue_ctx().await.client_primary.to_string();
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    // connect at 100; the post-confirm read one slot below the confirmed
+    // slot; then a query_account read at it.
+    rpc.set_account(
+        &primary,
+        &[100, TX_SLOT - 1, TX_SLOT],
+        client_primary_bytes(&[token_row(USDC_TOKEN_ID, 12_340_000)]),
+    );
+    rpc.set_send_scripts(vec![SendScript::confirmed(
+        TX_SLOT,
+        program_data_lines(&[bytemuck::bytes_of(&place_report(100_000_000))]),
+    )]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    assert_eq!(client.last_read_slot(), 100);
+    submit(&client, &cache, &ioc_buy("O-BELOW", spot, qty()));
+    eventually(|| client.task_count() == 1).await;
+    let primary_reads = || {
+        rpc.account_calls()
+            .iter()
+            .filter(|(p, _)| *p == primary)
+            .count()
+    };
+    assert_eq!(primary_reads(), 2, "the post-confirm read ran");
+    let events = drain(&mut rx);
+    assert!(account_states(&events).is_empty(), "{events:?}");
+    assert_eq!(client.last_read_slot(), 100);
+
+    client.query_account(query()).unwrap();
+    eventually(|| client.task_count() == 1).await;
+    assert_eq!(primary_reads(), 3);
+    assert_eq!(account_states(&drain(&mut rx)).len(), 1);
+    assert_eq!(client.last_read_slot(), TX_SLOT);
+}
+
+// ── Client: cancel, modify, query, reports, teardown, re-poll (spec §2.4, Inv 16, 17) ──
+
+/// The order events already in `rx`.
+fn drained_orders(rx: &mut UnboundedReceiver<ExecutionEvent>) -> Vec<OrderEventAny> {
+    drain(rx)
+        .into_iter()
+        .filter_map(|e| match e {
+            ExecutionEvent::Order(o) => Some(o),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Cache `order` as accepted (open) under venue order id `venue_order_id`.
+fn cache_open(cache: &Rc<RefCell<Cache>>, order: &OrderAny, venue_order_id: i64) {
+    let ts = UnixNanos::default();
+    let mut c = cache.borrow_mut();
+    c.add_order(order.clone(), None, Some(exec_client_id()), false)
+        .expect("cache order");
+    c.update_order(&OrderEventAny::Submitted(OrderSubmitted::new(
+        trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        account_id(),
+        UUID4::new(),
+        ts,
+        ts,
+    )))
+    .expect("submitted");
+    c.update_order(&OrderEventAny::Accepted(OrderAccepted::new(
+        trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        VenueOrderId::new(venue_order_id.to_string()),
+        account_id(),
+        UUID4::new(),
+        ts,
+        ts,
+        false,
+    )))
+    .expect("accepted");
+}
+
+type Rejection = (&'static str, ClientOrderId, Option<VenueOrderId>, String);
+
+/// `(kind, client_order_id, venue_order_id, reason)` per event; each is a
+/// cancel or modify rejection of `instrument_id` by `strategy_id()`.
+fn rejections(events: &[OrderEventAny], instrument_id: InstrumentId) -> Vec<Rejection> {
+    events
+        .iter()
+        .map(|e| {
+            assert_eq!(
+                (e.strategy_id(), e.instrument_id()),
+                (strategy_id(), instrument_id)
+            );
+            match e {
+                OrderEventAny::CancelRejected(r) => (
+                    "CancelRejected",
+                    r.client_order_id,
+                    r.venue_order_id,
+                    r.reason.to_string(),
+                ),
+                OrderEventAny::ModifyRejected(r) => (
+                    "ModifyRejected",
+                    r.client_order_id,
+                    r.venue_order_id,
+                    r.reason.to_string(),
+                ),
+                other => panic!("expected a cancel or modify rejection, got {other:?}"),
+            }
+        })
+        .collect()
+}
+
+fn nothing_rests(kind: &'static str, cid: &str, venue_order_id: Option<VenueOrderId>) -> Rejection {
+    (
+        kind,
+        ClientOrderId::from(cid),
+        venue_order_id,
+        DERIVERSE_NOTHING_RESTS.to_string(),
+    )
+}
+
+fn cancel(
+    instrument_id: InstrumentId,
+    cid: &str,
+    venue_order_id: Option<VenueOrderId>,
+) -> CancelOrder {
+    CancelOrder::new(
+        trader_id(),
+        Some(exec_client_id()),
+        strategy_id(),
+        instrument_id,
+        ClientOrderId::from(cid),
+        venue_order_id,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    )
+}
+
+fn cancel_all(instrument_id: InstrumentId, side: OrderSide) -> CancelAllOrders {
+    CancelAllOrders::new(
+        trader_id(),
+        Some(exec_client_id()),
+        strategy_id(),
+        instrument_id,
+        side,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    )
+}
+
+fn order_reports(instrument_id: Option<InstrumentId>) -> GenerateOrderStatusReports {
+    GenerateOrderStatusReports::new(
+        UUID4::new(),
+        UnixNanos::default(),
+        true,
+        instrument_id,
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
+fn fill_reports(
+    instrument_id: Option<InstrumentId>,
+    venue_order_id: Option<VenueOrderId>,
+    start: Option<UnixNanos>,
+    end: Option<UnixNanos>,
+) -> GenerateFillReports {
+    GenerateFillReports::new(
+        UUID4::new(),
+        UnixNanos::default(),
+        instrument_id,
+        venue_order_id,
+        start,
+        end,
+        None,
+        None,
+    )
+}
+
+/// Our `SpotClientInfo` with these `bids_entry` / `asks_entry` (order
+/// count = the high u16, spec §1.8).
+fn resting(bids_entry: u32, asks_entry: u32) -> SpotClientInfo {
+    SpotClientInfo {
+        bids_entry,
+        asks_entry,
+        ..our_row((0, 0), (0, 0))
+    }
+}
+
+/// ClientPrimary (client 65: 12.34 USDC, instrument 0's `SpotOrders` row at
+/// temp_id 1) and that row, both at slot 200; their addresses.
+async fn script_spot_orders(rpc: &ScriptedRpc, row: SpotClientInfo) -> (String, String) {
+    let ctx = venue_ctx().await;
+    let primary = ctx.client_primary.to_string();
+    let infos = spot_client_infos_address(&ctx.dir, &ctx.dir.instruments[&0]).to_string();
+    rpc.set_account(
+        &primary,
+        &[200],
+        client_primary_bytes(&[token_row(USDC_TOKEN_ID, 12_340_000), spot_orders_row(1)]),
+    );
+    rpc.set_account(&infos, &[200], infos_with(1, row));
+    (primary, infos)
+}
+
+/// Sent, never confirmed and never provably expired (height stays at lvbh).
+fn pending_script() -> SendScript {
+    let mut script = SendScript::expires();
+    script.epoch = Seq::of([(SLOT_A, BLOCKHASH_LVBH)]);
+    script
+}
+
+/// A Deriverse perp id outside the spot instrument map.
+fn perp_id() -> InstrumentId {
+    InstrumentId::from("WSOL-USDC-PERP.DERIVERSE")
+}
+
+#[tokio::test]
+async fn modify_is_modify_rejected_no_rpc() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    cache_open(&cache, &ioc_buy("O-MOD", spot, qty()), 701);
+    let calls = rpc.total_calls();
+    let modify = |cid: &str| {
+        ModifyOrder::new(
+            trader_id(),
+            Some(exec_client_id()),
+            strategy_id(),
+            spot,
+            ClientOrderId::from(cid),
+            None,
+            Some(Quantity::from("0.200000000")),
+            Some(Price::from("77.000000000")),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        )
+    };
+    client.modify_order(modify("O-MOD")).unwrap();
+    // Not cached: the raw-field event.
+    client.modify_order(modify("O-GONE")).unwrap();
+    assert_eq!(
+        rejections(&drained_orders(&mut rx), spot),
+        [
+            nothing_rests("ModifyRejected", "O-MOD", vid(701)),
+            nothing_rests("ModifyRejected", "O-GONE", None),
+        ]
+    );
+    assert_eq!(rpc.total_calls(), calls, "no RPC");
+}
+
+#[tokio::test]
+async fn cancel_and_batch_cancel_reject_per_order_no_rpc() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    cache_open(&cache, &ioc_buy("O-C1", spot, qty()), 711);
+    let calls = rpc.total_calls();
+    client.cancel_order(cancel(spot, "O-C1", vid(711))).unwrap();
+    client
+        .batch_cancel_orders(BatchCancelOrders::new(
+            trader_id(),
+            Some(exec_client_id()),
+            strategy_id(),
+            spot,
+            vec![cancel(spot, "O-C2", vid(712)), cancel(spot, "O-C3", None)],
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
+    assert_eq!(
+        rejections(&drained_orders(&mut rx), spot),
+        [
+            nothing_rests("CancelRejected", "O-C1", vid(711)),
+            nothing_rests("CancelRejected", "O-C2", vid(712)),
+            nothing_rests("CancelRejected", "O-C3", None),
+        ]
+    );
+    assert_eq!(rpc.total_calls(), calls, "no RPC");
+}
+
+#[tokio::test]
+async fn cancel_all_rejects_each_open_order_no_rpc() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    cache_open(&cache, &ioc_buy("O-BUY", spot, qty()), 721);
+    let sell = limit(
+        "O-SELL",
+        spot,
+        OrderSide::Sell,
+        qty(),
+        TimeInForce::Ioc,
+        NO_FLAGS,
+    );
+    cache_open(&cache, &sell, 722);
+    cache_open(&cache, &ioc_buy("O-PERP", perp_id(), qty()), 723);
+    // Cached but not open.
+    cache
+        .borrow_mut()
+        .add_order(
+            ioc_buy("O-INIT", spot, qty()),
+            None,
+            Some(exec_client_id()),
+            false,
+        )
+        .expect("cache order");
+    let calls = rpc.total_calls();
+
+    client
+        .cancel_all_orders(cancel_all(spot, OrderSide::Buy))
+        .unwrap();
+    assert_eq!(
+        rejections(&drained_orders(&mut rx), spot),
+        [nothing_rests("CancelRejected", "O-BUY", vid(721))]
+    );
+
+    client
+        .cancel_all_orders(cancel_all(spot, OrderSide::NoOrderSide))
+        .unwrap();
+    let mut both = rejections(&drained_orders(&mut rx), spot);
+    both.sort_by_key(|r| r.1.to_string());
+    assert_eq!(
+        both,
+        [
+            nothing_rests("CancelRejected", "O-BUY", vid(721)),
+            nothing_rests("CancelRejected", "O-SELL", vid(722)),
+        ]
+    );
+
+    // None open on that instrument and side: no event.
+    client
+        .cancel_all_orders(cancel_all(perp_id(), OrderSide::Sell))
+        .unwrap();
+    assert!(drained_orders(&mut rx).is_empty());
+    assert_eq!(rpc.total_calls(), calls, "no RPC");
+}
+
+#[tokio::test]
+async fn query_order_emits_nothing_no_rpc() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    cache_open(&cache, &ioc_buy("O-Q", spot, qty()), 731);
+    let calls = rpc.total_calls();
+    client
+        .query_order(QueryOrder::new(
+            trader_id(),
+            Some(exec_client_id()),
+            strategy_id(),
+            spot,
+            ClientOrderId::from("O-Q"),
+            vid(731),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(client.task_count(), 1, "no task beyond the interval");
+    assert!(drain(&mut rx).is_empty());
+    assert_eq!(rpc.total_calls(), calls, "no RPC");
+}
+
+#[tokio::test]
+async fn order_status_reports_err_on_rpc_failure() {
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (primary, infos) = script_spot_orders(&rpc, resting(0, 0)).await;
+    let (mut client, _rx, _cache) = connected(rpc.clone()).await;
+    let all = order_reports(None);
+    let reports = || client.generate_order_status_reports(&all);
+    assert!(reports().await.expect("nothing rests").is_empty());
+
+    for address in [&primary, &infos] {
+        rpc.set_account_info_failure(address, true);
+        let e = reports().await.expect_err("an RPC failure is Err");
+        assert!(
+            e.to_string().contains("scripted getAccountInfo failure"),
+            "{e:#}"
+        );
+        assert!(
+            client.generate_mass_status(None).await.is_err(),
+            "propagated"
+        );
+        rpc.set_account_info_failure(address, false);
+    }
+
+    // Decode failures: a row of another account type, and another client's
+    // row (spec §1.8).
+    rpc.set_account(&infos, &[200], vec![0; 24 + 64 * 2]);
+    reports().await.expect_err("an undecodable row is Err");
+    rpc.set_account(
+        &infos,
+        &[200],
+        infos_with(
+            1,
+            SpotClientInfo {
+                client: ClientId(13),
+                ..resting(0, 0)
+            },
+        ),
+    );
+    let e = reports().await.expect_err("another client's row is Err");
+    assert!(e.to_string().contains("client 13"), "{e:#}");
+
+    // Disconnected: no read, Err.
+    client.disconnect().await.unwrap();
+    let calls = rpc.total_calls();
+    client
+        .generate_order_status_reports(&order_reports(None))
+        .await
+        .expect_err("not connected is Err");
+    assert_eq!(rpc.total_calls(), calls);
+}
+
+#[tokio::test]
+async fn order_status_reports_err_when_venue_holds_resting_orders() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (_, infos) = script_spot_orders(&rpc, resting(0, 0)).await;
+    let (client, _rx, _cache) = connected(rpc.clone()).await;
+    for (bids, asks) in [(1 << 16 | 5, 0), (0, 2 << 16 | 9)] {
+        rpc.set_account(&infos, &[200], infos_with(1, resting(bids, asks)));
+        for instrument in [None, Some(spot)] {
+            let e = client
+                .generate_order_status_reports(&order_reports(instrument))
+                .await
+                .expect_err("a resting order is Err");
+            assert!(e.to_string().starts_with(DERIVERSE_RESTING_ORDERS), "{e:#}");
+        }
+    }
+    // The low u16 is the entry index, not a count.
+    rpc.set_account(&infos, &[200], infos_with(1, resting(5, 9)));
+    assert!(client
+        .generate_order_status_reports(&order_reports(None))
+        .await
+        .expect("nothing rests")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn order_status_reports_empty_when_nothing_rests_single_is_none() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (primary, infos) = script_spot_orders(&rpc, resting(0, 0)).await;
+    let (client, _rx, _cache) = connected(rpc.clone()).await;
+    for instrument in [Some(spot), None] {
+        let before = rpc.account_calls().len();
+        assert!(client
+            .generate_order_status_reports(&order_reports(instrument))
+            .await
+            .expect("nothing rests")
+            .is_empty());
+        assert_eq!(
+            rpc.account_calls()[before..],
+            [
+                (primary.clone(), None),
+                (infos.clone(), Some((0, 24 + 64 * 2)))
+            ]
+        );
+    }
+    // A Deriverse instrument outside the spot map has no row to read.
+    let calls = rpc.total_calls();
+    client
+        .generate_order_status_reports(&order_reports(Some(perp_id())))
+        .await
+        .expect_err("no spot instrument");
+    assert!(client
+        .generate_order_status_report(&GenerateOrderStatusReport::new(
+            UUID4::new(),
+            UnixNanos::default(),
+            Some(spot),
+            Some(ClientOrderId::from("O-1")),
+            None,
+            None,
+            None,
+        ))
+        .await
+        .expect("single report")
+        .is_none());
+    assert_eq!(rpc.total_calls(), calls, "neither reads the venue");
+
+    // No ClientPrimary account: nothing rests.
+    let bare = Arc::new(ScriptedRpc::mainnet());
+    let (client, _rx, _cache) = connected(bare).await;
+    assert!(client
+        .generate_order_status_reports(&order_reports(None))
+        .await
+        .expect("no account")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn fill_reports_served_from_session_record_no_rpc() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_send_scripts(vec![SendScript::confirmed(
+        TX_SLOT,
+        fixture_logs("tx_2m7vZAmp"),
+    )]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    let all = || fill_reports(None, None, None, None);
+    assert!(client
+        .generate_fill_reports(all())
+        .await
+        .unwrap()
+        .is_empty());
+
+    let order = ioc_buy("O-FILLS", spot, Quantity::from("0.064514173"));
+    submit(&client, &cache, &order);
+    let filled: Vec<_> = settled(&client, &mut rx)
+        .await
+        .into_iter()
+        .filter_map(|e| match e {
+            OrderEventAny::Filled(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(filled.len(), 2);
+
+    let calls = rpc.total_calls();
+    let reports = client.generate_fill_reports(all()).await.unwrap();
+    assert_eq!(reports.len(), 2);
+    for (r, f) in reports.iter().zip(&filled) {
+        assert_eq!(
+            (
+                r.account_id,
+                r.instrument_id,
+                r.venue_order_id,
+                r.trade_id,
+                r.order_side,
+                r.last_qty,
+                r.last_px,
+            ),
+            (
+                f.account_id,
+                f.instrument_id,
+                f.venue_order_id,
+                f.trade_id,
+                f.order_side,
+                f.last_qty,
+                f.last_px,
+            )
+        );
+        assert_eq!(
+            (
+                Some(r.commission),
+                r.liquidity_side,
+                r.client_order_id,
+                r.ts_event
+            ),
+            (
+                f.commission,
+                LiquiditySide::Taker,
+                Some(order.client_order_id()),
+                f.ts_event
+            )
+        );
+    }
+
+    let ts = filled[0].ts_event;
+    let v = vid(17_782_742);
+    for (cmd, n) in [
+        (fill_reports(Some(spot), v, Some(ts), Some(ts)), 2),
+        (fill_reports(Some(perp_id()), None, None, None), 0),
+        (fill_reports(None, vid(1), None, None), 0),
+        (
+            fill_reports(None, None, Some(UnixNanos::from(ts.as_u64() + 1)), None),
+            0,
+        ),
+        (
+            fill_reports(None, None, None, Some(UnixNanos::from(ts.as_u64() - 1))),
+            0,
+        ),
+    ] {
+        assert_eq!(client.generate_fill_reports(cmd).await.unwrap().len(), n);
+    }
+    assert_eq!(rpc.total_calls(), calls, "no RPC");
+}
+
+#[tokio::test]
+async fn position_reports_always_empty() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    script_spot_orders(&rpc, resting(0, 0)).await;
+    let (client, _rx, _cache) = connected(rpc.clone()).await;
+    let calls = rpc.total_calls();
+    for instrument in [None, Some(spot)] {
+        assert!(client
+            .generate_position_status_reports(&GeneratePositionStatusReports::new(
+                UUID4::new(),
+                UnixNanos::default(),
+                instrument,
+                None,
+                None,
+                None,
+                None,
+            ))
+            .await
+            .unwrap()
+            .is_empty());
+    }
+    assert_eq!(rpc.total_calls(), calls, "no RPC");
+}
+
+#[tokio::test]
+async fn mass_status_after_connect_reports_nothing_resting() {
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    script_spot_orders(&rpc, resting(0, 0)).await;
+    let (mut client, mut rx, _cache) = test_client(rpc.clone());
+    client.connect().await.expect("connect");
+    assert_eq!(
+        account_states(&drain(&mut rx)).len(),
+        1,
+        "connect's AccountState"
+    );
+    for lookback in [None, Some(60)] {
+        let mass = client
+            .generate_mass_status(lookback)
+            .await
+            .expect("mass status")
+            .expect("Some");
+        assert_eq!(
+            (mass.client_id, mass.account_id, mass.venue),
+            (exec_client_id(), account_id(), *DERIVERSE_VENUE)
+        );
+        assert_eq!(
+            (
+                mass.order_reports().len(),
+                mass.fill_reports().len(),
+                mass.position_reports().len()
+            ),
+            (0, 0, 0)
+        );
+    }
+}
+
+#[tokio::test]
+async fn mass_status_errs_when_venue_holds_resting_orders() {
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    script_spot_orders(&rpc, resting(1 << 16, 0)).await;
+    let (client, _rx, _cache) = connected(rpc).await;
+    let e = client
+        .generate_mass_status(None)
+        .await
+        .expect_err("a resting order is Err");
+    assert!(e.to_string().starts_with(DERIVERSE_RESTING_ORDERS), "{e:#}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn dispose_aborts_in_flight_poll_and_empties_registry() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_send_scripts(vec![pending_script()]);
+    let (mut client, mut rx, cache) = connected(rpc.clone()).await;
+    submit(&client, &cache, &ioc_buy("O-ABORT", spot, qty()));
+    eventually(|| rpc.calls(Method::GetSignatureStatus) == 1).await;
+
+    let handles = client.task_abort_handles();
+    assert_eq!(handles.len(), 2, "the interval and the submit's poll");
+    client.dispose().unwrap();
+    eventually(|| handles.iter().all(AbortHandle::is_finished)).await;
+    assert_eq!(client.task_count(), 0);
+    assert_eq!(
+        client.in_flight(),
+        1,
+        "the aborted poll's entry is retained"
+    );
+
+    // The poll is gone: no status read over several poll intervals.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(rpc.calls(Method::GetSignatureStatus), 1);
+    assert_eq!(
+        shape(&drained_orders(&mut rx)),
+        [("Submitted", None)],
+        "pending: no terminal event"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_repolls_an_aborted_entry_to_its_row() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    // Pending at the first status read; confirmed with fills at the next.
+    let mut script = SendScript::confirmed(TX_SLOT, fixture_logs("tx_2m7vZAmp"));
+    script.status = Seq::of([None, Some(confirmed_status(TX_SLOT, None))]);
+    rpc.set_send_scripts(vec![script]);
+    let (mut client, mut rx, cache) = connected(rpc.clone()).await;
+    submit(
+        &client,
+        &cache,
+        &ioc_buy("O-REPOLL", spot, Quantity::from("0.064514173")),
+    );
+    eventually(|| rpc.calls(Method::GetSignatureStatus) == 1).await;
+    client.disconnect().await.unwrap();
+    assert_eq!(client.task_count(), 0);
+    assert_eq!(client.in_flight(), 1, "retained across the teardown");
+    assert_eq!(shape(&drained_orders(&mut rx)), [("Submitted", None)]);
+    assert_eq!(rpc.calls(Method::GetTransaction), 0);
+
+    client.connect().await.expect("reconnect");
+    let v = vid(17_782_742);
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [("Accepted", v), ("Filled", v), ("Filled", v)]
+    );
+    assert_eq!(client.in_flight(), 0, "terminal");
+    let signature = tx_signature(&rpc.sent()[0]);
+    assert_eq!(rpc.status_calls(&signature), 2);
+    assert_eq!(
+        rpc.calls(Method::SendTransaction),
+        1,
+        "re-polled, never re-sent"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_skips_anomaly_entries() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let mut truncated = program_data_lines(&[
+        bytemuck::bytes_of(&place_report(100_000_000)),
+        bytemuck::bytes_of(&fill_report(60_000_000, 11)),
+    ]);
+    truncated.pop();
+    truncated.push(LOG_TRUNCATED.to_string());
+    let mut pending = SendScript::confirmed(
+        TX_SLOT,
+        program_data_lines(&[bytemuck::bytes_of(&place_report(200_000_000))]),
+    );
+    pending.status = Seq::of([None, Some(confirmed_status(TX_SLOT, None))]);
+    rpc.set_send_scripts(vec![SendScript::confirmed(TX_SLOT, truncated), pending]);
+    let (mut client, mut rx, cache) = connected(rpc.clone()).await;
+
+    submit(&client, &cache, &ioc_buy("O-ANOM", spot, qty()));
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [
+            ("Submitted", None),
+            ("Accepted", vid(VID)),
+            ("Filled", vid(VID))
+        ]
+    );
+    let anomaly = tx_signature(&rpc.sent()[0]);
+    // Distinct quantity: identical orders sign identical transactions.
+    submit(
+        &client,
+        &cache,
+        &ioc_buy("O-PEND", spot, Quantity::from("0.200000000")),
+    );
+    eventually(|| rpc.sent().len() == 2 && rpc.status_calls(&tx_signature(&rpc.sent()[1])) == 1)
+        .await;
+    client.disconnect().await.unwrap();
+    assert_eq!(client.in_flight(), 2);
+    drain(&mut rx);
+    let anomaly_polls = rpc.status_calls(&anomaly);
+
+    client.connect().await.expect("reconnect");
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [("Accepted", vid(VID)), ("Canceled", vid(VID))],
+        "the pending entry resolves"
+    );
+    assert_eq!(
+        rpc.status_calls(&anomaly),
+        anomaly_polls,
+        "no status call for the anomaly entry"
+    );
+    assert_eq!(client.in_flight(), 1, "the anomaly entry stays retained");
+}

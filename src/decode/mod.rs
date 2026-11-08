@@ -6,4 +6,5 @@
 pub mod client;
 pub mod instr;
 pub mod logs;
+pub mod spot;
 pub mod token;

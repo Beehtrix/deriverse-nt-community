@@ -22,6 +22,7 @@
 //! fill/cancel proof are decoded from the CONFIRMED transaction's own logs
 //! fetched via signature polling — logsSubscribe is not consulted here.
 
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -29,14 +30,17 @@ use solana_pubkey::Pubkey;
 
 use nautilus_deriverse::common::consts::{DF, USDC_MINT};
 use nautilus_deriverse::config::DeriverseExecClientConfig;
-use nautilus_deriverse::decode::client::{client_spot_token_balance, qty_target_from_balance};
+use nautilus_deriverse::decode::client::{
+    client_spot_token_balance, decode_client_primary, qty_target_from_balance,
+};
 use nautilus_deriverse::decode::instr::decode_instr_account;
 use nautilus_deriverse::decode::logs::{decode_program_data_line, DeriverseLogEvent};
 use nautilus_deriverse::rpc::{DeriverseRpcClient, SolanaRpc};
-use nautilus_deriverse::tx::accounts::{resolve_directory, VenueContext};
+use nautilus_deriverse::tx::accounts::{resolve_directory, resolve_instrument_lut, VenueContext};
 use nautilus_deriverse::tx::build::{
-    snap_qty_to_step_raw, NewSpotOrderArgs, ResolvedLut, SpotOrderCancelArgs, TxBuilder,
+    snap_qty_to_step_raw, NewSpotOrderArgs, SpotOrderCancelArgs, TxBuilder,
 };
+use nautilus_deriverse::tx::keys::{load_signing_key, signer_pubkey};
 use nautilus_deriverse::tx::send::{BlockhashCache, SubmitOutcome, TxLedger, TxRecord, TxSender};
 
 fn arg(name: &str) -> Option<String> {
@@ -53,27 +57,6 @@ fn flag(name: &str) -> bool {
 
 fn required(name: &str) -> anyhow::Result<String> {
     arg(name).ok_or_else(|| anyhow::anyhow!("missing required {name} <value>"))
-}
-
-// load_keypair / pubkey_of: identical to bin/setup.rs (bins are separate
-// targets; duplicating these ~20 lines beats a pub-in-lib secrets helper).
-fn load_keypair(path: &str) -> anyhow::Result<ed25519_dalek::SigningKey> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| anyhow::anyhow!("cannot read keypair file {path}: {e}"))?;
-    let bytes: Vec<u8> = serde_json::from_str(&raw)
-        .map_err(|_| anyhow::anyhow!("keypair file {path} is not a JSON byte array"))?;
-    anyhow::ensure!(bytes.len() == 64, "keypair file must hold 64 bytes");
-    let seed: [u8; 32] = bytes[..32].try_into().expect("seed slice");
-    let key = ed25519_dalek::SigningKey::from_bytes(&seed);
-    anyhow::ensure!(
-        key.verifying_key().to_bytes()[..] == bytes[32..],
-        "keypair file pubkey half does not match its seed"
-    );
-    Ok(key)
-}
-
-fn pubkey_of(key: &ed25519_dalek::SigningKey) -> Pubkey {
-    Pubkey::new_from_array(key.verifying_key().to_bytes())
 }
 
 fn print_own_reports(logs: &[String]) -> (Option<i64>, bool, bool) {
@@ -125,8 +108,8 @@ async fn main() -> anyhow::Result<()> {
         keypair_path: Some(keypair_path.clone().into()),
         ..Default::default()
     };
-    let key = load_keypair(&keypair_path)?;
-    let signer = pubkey_of(&key);
+    let key = load_signing_key(Path::new(&keypair_path))?;
+    let signer = signer_pubkey(&key);
     let rpc = Arc::new(DeriverseRpcClient::new(
         cfg.effective_rpc_url(),
         cfg.effective_program_id(),
@@ -158,23 +141,7 @@ async fn main() -> anyhow::Result<()> {
         compute_unit_limit: cfg.compute_unit_limit,
         compute_unit_price_microlamports: cfg.priority_fee_microlamports,
     };
-    let luts = vec![ResolvedLut {
-        address: meta.lut_address,
-        // Resolve the instrument LUT's address list live (ALT layout:
-        // addresses start at byte 56, 32 B each).
-        addresses: {
-            match rpc
-                .get_account_info(&meta.lut_address.to_string(), None)
-                .await?
-            {
-                Some((_s, bytes)) if bytes.len() > 56 => bytes[56..]
-                    .chunks_exact(32)
-                    .map(|c| Pubkey::new_from_array(c.try_into().expect("32")))
-                    .collect(),
-                _ => Vec::new(), // no LUT ⇒ uncompressed v0 (still valid)
-            }
-        },
-    }];
+    let luts = vec![resolve_instrument_lut(rpc.as_ref(), &meta).await?];
 
     let ledger: TxLedger<String> = TxLedger::new();
     let blockhash_cache = BlockhashCache::new(Arc::clone(&rpc), cfg.blockhash_refresh_secs);
@@ -245,12 +212,9 @@ async fn main() -> anyhow::Result<()> {
                     .ok_or_else(|| {
                         anyhow::anyhow!("client primary account missing — run setup first")
                     })?;
-                let raw = client_spot_token_balance(
-                    &acct,
-                    cfg.effective_program_version(),
-                    meta.asset_token_id,
-                )?
-                .unwrap_or(0);
+                let (_header, records) =
+                    decode_client_primary(&acct, cfg.effective_program_version())?;
+                let raw = client_spot_token_balance(&records, meta.asset_token_id).unwrap_or(0);
                 let (q, target_raw) = qty_target_from_balance(raw, meta.asset_decs, step)?;
                 anyhow::ensure!(
                     target_raw > 0,
@@ -312,22 +276,27 @@ async fn main() -> anyhow::Result<()> {
             let (blockhash, lvbh) = blockhash_cache.get().await?;
             let tx = builder.build_signed_tx(&[ix], &key, &blockhash, &luts)?;
             let local_key = format!("place-{}", tx.signature_base58());
-            ledger.insert_before_send(
-                local_key.clone(),
-                TxRecord {
-                    signature: tx.signature_base58(),
-                    venue_order_id: None,
-                    last_valid_block_height: lvbh,
-                },
-            );
+            ledger
+                .insert_before_send(
+                    local_key.clone(),
+                    TxRecord {
+                        signature: tx.signature_base58(),
+                        venue_order_id: None,
+                        last_valid_block_height: lvbh,
+                    },
+                )
+                .map_err(|holder| {
+                    anyhow::anyhow!("transaction identical to in-flight {holder}'s")
+                })?;
             println!("sig: {}", tx.signature_base58());
             // Ledger prune discipline (Invariant 11): TERMINAL outcomes only
             // — landed-but-failed, IOC (fills or dies, never rests), expiry,
             // definite reject. A confirmed RESTING order is NOT terminal:
             // its record (with the bound venue_order_id) stays until the
             // cancel/fill leg. Bins are one-shot so the retained record dies
-            // with the process; M1b keys the long-lived ledger by
-            // ClientOrderId and prunes on the same terminal set.
+            // with the process; the execution client keys its long-lived
+            // ledger by ClientOrderId and keeps a terminal record until a
+            // block-height read passes its last_valid_block_height.
             match sender.submit_and_confirm(&tx, lvbh).await? {
                 SubmitOutcome::Confirmed { slot, logs, err } => {
                     if let Some(err) = err {
@@ -366,7 +335,7 @@ async fn main() -> anyhow::Result<()> {
                     ledger.prune_terminal(&local_key);
                     anyhow::bail!("tx EXPIRED — nothing landed; safe to re-run once")
                 }
-                SubmitOutcome::Rejected { reason } => {
+                SubmitOutcome::Rejected { reason, .. } => {
                     ledger.prune_terminal(&local_key);
                     anyhow::bail!("REJECTED: {reason}")
                 }
@@ -398,7 +367,7 @@ async fn main() -> anyhow::Result<()> {
                     anyhow::ensure!(saw_cancel, "no SpotOrderCancelReport in own logs");
                 }
                 SubmitOutcome::Expired => anyhow::bail!("cancel EXPIRED — re-run once"),
-                SubmitOutcome::Rejected { reason } => anyhow::bail!("REJECTED: {reason}"),
+                SubmitOutcome::Rejected { reason, .. } => anyhow::bail!("REJECTED: {reason}"),
             }
         }
         other => anyhow::bail!("unknown subcommand: {other} (place|cancel)"),

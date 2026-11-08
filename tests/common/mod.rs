@@ -1,0 +1,792 @@
+//! Offline venue for the execution-client tests (`tests/exec_client.rs`):
+//! `ScriptedRpc`, a `SolanaRpc` whose every answer is scripted, the byte
+//! builders for the accounts and logs it serves, and `test_client`, a
+//! started client over it with a per-thread event channel and log capture.
+//!
+//! `ScriptedRpc::mainnet()` serves the venue directory (`resolve_directory`
+//! runs offline): the token registry (tag 4: USDC id 1 at 6 dp, WSOL id 2 at
+//! 9 dp) and instrument 0 (tag 7: `fixtures/instr0_mainnet.bin`), whose
+//! account is also readable by `get_account_info` at its capture slot.
+//! `mainnet_6dp()` patches the instrument header's `asset_token_decs_count`
+//! to 6; the token registry is unchanged.
+//!
+//! Confirm path: each `send_transaction` takes the next send result (empty
+//! script ⇒ `Ok`, the tx's own signature) and records the sent base64. Send
+//! `k` gets its own copy of confirm script `k` (the last one for later
+//! sends; `SendScript::default()` when none is set). `get_signature_status`,
+//! `get_signature_status_searched` and `get_transaction` read the script of
+//! the signature they name; `get_epoch_info`, which names none, reads the
+//! script of the latest `get_signature_status` signature.
+
+#![allow(dead_code)] // each test crate mounting this module uses a subset
+
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::mem::offset_of;
+use std::rc::Rc;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex, Once};
+use std::time::Duration;
+
+use base64::Engine as _;
+use bytemuck::Zeroable;
+use drv_models::instruction_data::NewSpotOrderData;
+use drv_models::new_types::client::ClientId;
+use drv_models::state::client_primary_account_header::ClientPrimaryAccountHeader;
+use drv_models::state::instrument::InstrAccountHeader;
+use drv_models::state::spots::spot_infos::SpotClientInfo;
+use drv_models::state::types::account_type::AccountType;
+use drv_models::state::types::AssetRecord;
+use ed25519_dalek::SigningKey;
+use nautilus_common::cache::{Cache, CacheView};
+use nautilus_common::clients::ExecutionClient;
+use nautilus_common::live::runner::replace_exec_event_sender;
+use nautilus_common::messages::ExecutionEvent;
+use nautilus_core::time::get_atomic_clock_realtime;
+use nautilus_model::identifiers::{AccountId, TraderId};
+use solana_pubkey::Pubkey;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use nautilus_deriverse::common::consts::{
+    INSTR_HEADER_LEN, MARKET_DEPTH, PROGRAM_ID, PROGRAM_VERSION, USDC_MINT, WSOL_MINT,
+};
+use nautilus_deriverse::config::DeriverseExecClientConfig;
+use nautilus_deriverse::decode::logs::PROGRAM_DATA_PREFIX;
+use nautilus_deriverse::decode::spot::SPOT_TRADE_HEADER_LEN;
+use nautilus_deriverse::decode::token::TOKEN_STATE_LEN;
+use nautilus_deriverse::execution::DeriverseExecutionClient;
+use nautilus_deriverse::factories::DeriverseExecutionClientFactory;
+use nautilus_deriverse::rpc::{SendError, SignatureStatus, SolanaRpc};
+use nautilus_deriverse::tx::accounts::{
+    derive_drvs_authority, discriminator_memcmp_base58, program_token_account,
+};
+use nautilus_deriverse::tx::send::ROOTING_MARGIN_SLOTS;
+
+/// Token-registry ids of mainnet instrument 0 (crncy, asset).
+pub const USDC_TOKEN_ID: u32 = 1;
+pub const WSOL_TOKEN_ID: u32 = 2;
+/// `last_valid_block_height` of the scripted blockhash.
+pub const BLOCKHASH_LVBH: u64 = 340_000_000;
+/// `getEpochInfo.absoluteSlot` of the default scripts (slot_A).
+pub const SLOT_A: u64 = 360_000_000;
+/// Slot of the default confirmed transaction.
+pub const TX_SLOT: u64 = 360_000_010;
+
+const INSTR0_JSON: &str = include_str!("../fixtures/instr0_mainnet.json");
+const INSTR0_BIN: &[u8] = include_bytes!("../fixtures/instr0_mainnet.bin");
+
+/// The scripted blockhash (base58 of 32 × 0x5a).
+#[must_use]
+pub fn blockhash() -> String {
+    bs58::encode([0x5a_u8; 32]).into_string()
+}
+
+fn instr0_json() -> serde_json::Value {
+    serde_json::from_str(INSTR0_JSON).expect("instr0_mainnet.json")
+}
+
+/// Mainnet instrument 0's account address.
+#[must_use]
+pub fn instr0_pubkey() -> String {
+    instr0_json()["pubkey"]
+        .as_str()
+        .expect("pubkey")
+        .to_string()
+}
+
+fn instr0_slot() -> u64 {
+    instr0_json()["slot"].as_u64().expect("slot")
+}
+
+/// RPC methods, for the per-method call counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Method {
+    GetAccountInfo,
+    GetProgramAccounts,
+    GetLatestBlockhash,
+    GetBlockHeight,
+    GetEpochInfo,
+    GetSlot,
+    GetBalance,
+    GetSignatureStatus,
+    GetSignatureStatusSearched,
+    SendTransaction,
+    GetTransaction,
+}
+
+/// Scripted answer sequence: each read takes the next value; the last
+/// value repeats.
+#[derive(Clone, Debug)]
+pub struct Seq<T: Clone>(VecDeque<T>);
+
+impl<T: Clone> Seq<T> {
+    pub fn of(values: impl IntoIterator<Item = T>) -> Self {
+        let q: VecDeque<T> = values.into_iter().collect();
+        assert!(!q.is_empty(), "a scripted sequence needs a value");
+        Self(q)
+    }
+
+    fn next(&mut self) -> T {
+        if self.0.len() > 1 {
+            self.0.pop_front().expect("non-empty")
+        } else {
+            self.0[0].clone()
+        }
+    }
+}
+
+/// `SignatureStatus` at `confirmed` commitment.
+#[must_use]
+pub fn confirmed_status(slot: u64, err: Option<serde_json::Value>) -> SignatureStatus {
+    SignatureStatus {
+        slot,
+        confirmation_status: "confirmed".to_string(),
+        err,
+    }
+}
+
+/// Confirm-path answers for one sent transaction.
+#[derive(Clone, Debug)]
+pub struct SendScript {
+    pub status: Seq<Option<SignatureStatus>>,
+    /// `get_transaction`: `(slot, logs)`.
+    pub transaction: Seq<Option<(u64, Vec<String>)>>,
+    /// `get_epoch_info`: `(absolute_slot, block_height)`.
+    pub epoch: Seq<(u64, u64)>,
+    /// `get_signature_status_searched`: `(node_slot, status)`.
+    pub searched: Seq<(u64, Option<SignatureStatus>)>,
+}
+
+impl SendScript {
+    /// Confirmed at `slot` with no on-chain error; `get_transaction`
+    /// serves `logs`.
+    #[must_use]
+    pub fn confirmed(slot: u64, logs: Vec<String>) -> Self {
+        Self::confirmed_err(slot, logs, None)
+    }
+
+    /// Confirmed at `slot` with on-chain error `err`.
+    #[must_use]
+    pub fn confirmed_err(slot: u64, logs: Vec<String>, err: Option<serde_json::Value>) -> Self {
+        Self {
+            status: Seq::of([Some(confirmed_status(slot, err))]),
+            transaction: Seq::of([Some((slot, logs))]),
+            epoch: Seq::of([(SLOT_A, BLOCKHASH_LVBH)]),
+            searched: Seq::of([(SLOT_A, None)]),
+        }
+    }
+
+    /// Never lands: height past `BLOCKHASH_LVBH` at slot_A, and the
+    /// ledger read is absent at `SLOT_A + ROOTING_MARGIN_SLOTS`.
+    #[must_use]
+    pub fn expires() -> Self {
+        Self {
+            status: Seq::of([None]),
+            transaction: Seq::of([None]),
+            epoch: Seq::of([(SLOT_A, BLOCKHASH_LVBH + 1)]),
+            searched: Seq::of([(SLOT_A + ROOTING_MARGIN_SLOTS, None)]),
+        }
+    }
+}
+
+impl Default for SendScript {
+    /// Confirmed at `TX_SLOT` with no logs.
+    fn default() -> Self {
+        Self::confirmed(TX_SLOT, Vec::new())
+    }
+}
+
+struct Account {
+    slots: Seq<u64>,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct State {
+    accounts: HashMap<String, Account>,
+    failing_accounts: Vec<String>,
+    account_calls: Vec<(String, Option<(u64, u64)>)>,
+    program_accounts: HashMap<String, Vec<(String, Vec<u8>)>>,
+    blockhash_fails: bool,
+    send_results: VecDeque<Result<(), SendError>>,
+    sent: Vec<String>,
+    templates: Vec<SendScript>,
+    live: HashMap<String, SendScript>,
+    /// The signature of every `get_signature_status` call, in order.
+    status_calls: Vec<String>,
+    answers: Vec<(Method, u64)>,
+}
+
+impl State {
+    fn template(&self, index: usize) -> SendScript {
+        self.templates
+            .get(index)
+            .or(self.templates.last())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The live script of `sig`, which the mock was sent: every poll
+    /// follows a send.
+    fn script(&mut self, sig: &str) -> &mut SendScript {
+        self.live
+            .get_mut(sig)
+            .expect("a signature the mock was sent")
+    }
+
+    fn answered(&mut self, m: Method) {
+        self.answers
+            .push((m, get_atomic_clock_realtime().get_time_ns().as_u64()));
+    }
+}
+
+fn slice(bytes: &[u8], data_slice: Option<(u64, u64)>) -> Vec<u8> {
+    match data_slice {
+        None => bytes.to_vec(),
+        Some((offset, len)) => {
+            let start = usize::try_from(offset)
+                .unwrap_or(usize::MAX)
+                .min(bytes.len());
+            let end = start
+                .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
+                .min(bytes.len());
+            bytes[start..end].to_vec()
+        }
+    }
+}
+
+/// The signature of a serialized transaction (bytes `[1..65]`: one
+/// signature after its shortvec count).
+#[must_use]
+pub fn tx_signature(tx_base64: &str) -> String {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(tx_base64)
+        .expect("transaction base64");
+    assert_eq!(bytes[0], 1, "one signature");
+    bs58::encode(&bytes[1..65]).into_string()
+}
+
+pub struct ScriptedRpc {
+    state: Mutex<State>,
+}
+
+impl ScriptedRpc {
+    /// No accounts, no program accounts, default scripts.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    /// Token registry + mainnet instrument 0 (module doc).
+    #[must_use]
+    pub fn mainnet() -> Self {
+        Self::venue(INSTR0_BIN.to_vec())
+    }
+
+    /// `mainnet()` with instrument 0 at 6 asset decimals.
+    #[must_use]
+    pub fn mainnet_6dp() -> Self {
+        let mut instr = INSTR0_BIN.to_vec();
+        let at = offset_of!(InstrAccountHeader, asset_token_decs_count);
+        instr[at..at + 4].copy_from_slice(&6u32.to_le_bytes());
+        Self::venue(instr)
+    }
+
+    fn venue(instr: Vec<u8>) -> Self {
+        let rpc = Self::empty();
+        let program_id = Pubkey::from_str(PROGRAM_ID).expect("program id");
+        let auth = derive_drvs_authority(&program_id);
+        let tokens = [(USDC_TOKEN_ID, USDC_MINT, 6), (WSOL_TOKEN_ID, WSOL_MINT, 9)]
+            .into_iter()
+            .map(|(id, mint, decimals)| {
+                let mint = Pubkey::from_str(mint).expect("mint");
+                let vault = program_token_account(&program_id, PROGRAM_VERSION, &mint, &auth);
+                (
+                    Pubkey::new_from_array([100 + id as u8; 32]).to_string(),
+                    token_state_bytes(id, &mint, &vault, decimals),
+                )
+            })
+            .collect();
+        rpc.set_program_accounts(AccountType::Token as u32, tokens);
+        rpc.set_program_accounts(
+            AccountType::Instr as u32,
+            vec![(instr0_pubkey(), instr.clone())],
+        );
+        rpc.set_account(&instr0_pubkey(), &[instr0_slot()], instr);
+        rpc
+    }
+
+    fn st(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().expect("scripted rpc lock")
+    }
+
+    /// Serve `bytes` at `pubkey`; call `i` answers at `slots[i]` (the last
+    /// slot repeats). Replaces any earlier account at `pubkey`.
+    pub fn set_account(&self, pubkey: &str, slots: &[u64], bytes: Vec<u8>) {
+        self.st().accounts.insert(
+            pubkey.to_string(),
+            Account {
+                slots: Seq::of(slots.iter().copied()),
+                bytes,
+            },
+        );
+    }
+
+    /// `get_account_info(pubkey)` returns `Err` while `failing`.
+    pub fn set_account_info_failure(&self, pubkey: &str, failing: bool) {
+        let mut st = self.st();
+        st.failing_accounts.retain(|p| p != pubkey);
+        if failing {
+            st.failing_accounts.push(pubkey.to_string());
+        }
+    }
+
+    /// The `getProgramAccounts` answer for discriminator `(tag, PROGRAM_VERSION)`.
+    pub fn set_program_accounts(&self, tag: u32, accounts: Vec<(String, Vec<u8>)>) {
+        self.st()
+            .program_accounts
+            .insert(discriminator_memcmp_base58(tag, PROGRAM_VERSION), accounts);
+    }
+
+    /// `get_latest_blockhash` returns `Err` from now on.
+    pub fn fail_blockhash(&self) {
+        self.st().blockhash_fails = true;
+    }
+
+    /// Queue a `send_transaction` result: sends take them in order; an
+    /// empty queue answers `Ok`.
+    pub fn push_send(&self, result: Result<(), SendError>) {
+        self.st().send_results.push_back(result);
+    }
+
+    /// Confirm scripts by send index (module doc).
+    pub fn set_send_scripts(&self, scripts: Vec<SendScript>) {
+        self.st().templates = scripts;
+    }
+
+    #[must_use]
+    pub fn calls(&self, m: Method) -> u64 {
+        self.st().answers.iter().filter(|(am, _)| *am == m).count() as u64
+    }
+
+    /// Every RPC call the mock answered.
+    #[must_use]
+    pub fn total_calls(&self) -> u64 {
+        self.st().answers.len() as u64
+    }
+
+    /// Realtime-clock nanos (the clock NT's emitter reads) at each answer
+    /// of `m`, in call order.
+    #[must_use]
+    pub fn answer_times(&self, m: Method) -> Vec<u64> {
+        self.st()
+            .answers
+            .iter()
+            .filter(|(am, _)| *am == m)
+            .map(|(_, t)| *t)
+            .collect()
+    }
+
+    /// `(pubkey, data_slice)` of every `get_account_info` call, in order.
+    #[must_use]
+    pub fn account_calls(&self) -> Vec<(String, Option<(u64, u64)>)> {
+        self.st().account_calls.clone()
+    }
+
+    /// The `get_signature_status` calls for `signature`.
+    #[must_use]
+    pub fn status_calls(&self, signature: &str) -> usize {
+        self.st()
+            .status_calls
+            .iter()
+            .filter(|s| *s == signature)
+            .count()
+    }
+
+    /// The base64 of every `send_transaction` call, whatever its result.
+    #[must_use]
+    pub fn sent(&self) -> Vec<String> {
+        self.st().sent.clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl SolanaRpc for ScriptedRpc {
+    async fn get_account_info(
+        &self,
+        pubkey: &str,
+        data_slice: Option<(u64, u64)>,
+    ) -> anyhow::Result<Option<(u64, Vec<u8>)>> {
+        let mut st = self.st();
+        st.account_calls.push((pubkey.to_string(), data_slice));
+        let answer = if st.failing_accounts.iter().any(|p| p == pubkey) {
+            Err(anyhow::anyhow!(
+                "scripted getAccountInfo failure for {pubkey}"
+            ))
+        } else {
+            Ok(st
+                .accounts
+                .get_mut(pubkey)
+                .map(|a| (a.slots.next(), slice(&a.bytes, data_slice))))
+        };
+        st.answered(Method::GetAccountInfo);
+        answer
+    }
+
+    async fn get_program_accounts(
+        &self,
+        memcmp_offset0_base58: &str,
+        data_slice: Option<(u64, u64)>,
+    ) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+        let mut st = self.st();
+        let answer = st
+            .program_accounts
+            .get(memcmp_offset0_base58)
+            .map(|accounts| {
+                accounts
+                    .iter()
+                    .map(|(p, b)| (p.clone(), slice(b, data_slice)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        st.answered(Method::GetProgramAccounts);
+        Ok(answer)
+    }
+
+    async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64)> {
+        let mut st = self.st();
+        let fails = st.blockhash_fails;
+        st.answered(Method::GetLatestBlockhash);
+        if fails {
+            anyhow::bail!("scripted getLatestBlockhash failure");
+        }
+        Ok((blockhash(), BLOCKHASH_LVBH))
+    }
+
+    async fn get_block_height(&self) -> anyhow::Result<u64> {
+        self.st().answered(Method::GetBlockHeight);
+        Ok(BLOCKHASH_LVBH)
+    }
+
+    async fn get_epoch_info(&self) -> anyhow::Result<(u64, u64)> {
+        let mut st = self.st();
+        let sig = st
+            .status_calls
+            .last()
+            .cloned()
+            .expect("a status read precedes the height proof");
+        let answer = st.script(&sig).epoch.next();
+        st.answered(Method::GetEpochInfo);
+        Ok(answer)
+    }
+
+    async fn get_slot(&self) -> anyhow::Result<u64> {
+        self.st().answered(Method::GetSlot);
+        Ok(SLOT_A)
+    }
+
+    async fn get_balance(&self, _pubkey: &str) -> anyhow::Result<u64> {
+        self.st().answered(Method::GetBalance);
+        Ok(0)
+    }
+
+    async fn get_signature_status(
+        &self,
+        signature: &str,
+    ) -> anyhow::Result<Option<SignatureStatus>> {
+        let mut st = self.st();
+        st.status_calls.push(signature.to_string());
+        let answer = st.script(signature).status.next();
+        st.answered(Method::GetSignatureStatus);
+        Ok(answer)
+    }
+
+    async fn get_signature_status_searched(
+        &self,
+        signature: &str,
+    ) -> anyhow::Result<(u64, Option<SignatureStatus>)> {
+        let mut st = self.st();
+        let answer = st.script(signature).searched.next();
+        st.answered(Method::GetSignatureStatusSearched);
+        Ok(answer)
+    }
+
+    async fn send_transaction(&self, tx_base64: &str) -> Result<String, SendError> {
+        let mut st = self.st();
+        let index = st.sent.len();
+        st.sent.push(tx_base64.to_string());
+        let sig = tx_signature(tx_base64);
+        let script = st.template(index);
+        st.live.insert(sig.clone(), script);
+        let answer = st.send_results.pop_front().unwrap_or(Ok(())).map(|()| sig);
+        st.answered(Method::SendTransaction);
+        answer
+    }
+
+    async fn get_transaction(&self, signature: &str) -> anyhow::Result<Option<(u64, Vec<String>)>> {
+        let mut st = self.st();
+        let answer = st.script(signature).transaction.next();
+        st.answered(Method::GetTransaction);
+        Ok(answer)
+    }
+}
+
+// ── Execution client ──
+
+/// The test signer (seed 32 × 0x07).
+#[must_use]
+pub fn signing_key() -> SigningKey {
+    SigningKey::from_bytes(&[7u8; 32])
+}
+
+#[must_use]
+pub fn trader_id() -> TraderId {
+    TraderId::from("TESTER-001")
+}
+
+#[must_use]
+pub fn account_id() -> AccountId {
+    AccountId::from("DERIVERSE-001")
+}
+
+/// A started execution client over `rpc` and `signing_key()`, built on the
+/// factory's core, with a fresh execution-event channel for this thread.
+pub fn test_client(
+    rpc: Arc<ScriptedRpc>,
+) -> (
+    DeriverseExecutionClient,
+    UnboundedReceiver<ExecutionEvent>,
+    Rc<RefCell<Cache>>,
+) {
+    let (sender, rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_exec_event_sender(sender);
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let core = DeriverseExecutionClientFactory::new(trader_id(), account_id())
+        .core("DERIVERSE", CacheView::new(cache.clone()));
+    let mut client = DeriverseExecutionClient::new(core, DeriverseExecClientConfig::default())
+        .expect("client")
+        .with_rpc(rpc, signing_key());
+    client.start().expect("start");
+    (client, rx, cache)
+}
+
+/// Every event already in `rx`.
+pub fn drain(rx: &mut UnboundedReceiver<ExecutionEvent>) -> Vec<ExecutionEvent> {
+    let mut v = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        v.push(e);
+    }
+    v
+}
+
+/// Wait (2 s at most) until `cond` holds.
+pub async fn eventually(mut cond: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !cond() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "condition not met within 2 s"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+thread_local! {
+    static LOG_RECORDS: RefCell<Vec<(log::Level, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Keeps every log record on the thread that logged it.
+struct ThreadLogCapture;
+
+impl log::Log for ThreadLogCapture {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        LOG_RECORDS.with(|v| {
+            v.borrow_mut()
+                .push((record.level(), record.args().to_string()));
+        });
+    }
+
+    fn flush(&self) {}
+}
+
+static LOG_CAPTURE: ThreadLogCapture = ThreadLogCapture;
+
+/// Install the per-thread log capture (once per process) and clear this
+/// thread's records.
+pub fn capture_logs() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        log::set_logger(&LOG_CAPTURE).expect("one logger per test binary");
+        log::set_max_level(log::LevelFilter::Debug);
+    });
+    LOG_RECORDS.with(|v| v.borrow_mut().clear());
+}
+
+/// The records this thread logged since `capture_logs()`.
+#[must_use]
+pub fn captured_logs() -> Vec<(log::Level, String)> {
+    LOG_RECORDS.with(|v| v.borrow().clone())
+}
+
+// ── Byte builders ──
+
+/// One 88-B `TokenState` (`decode/token.rs`): tag/version, mint@8,
+/// vault@40, id@72, mask@76 with the decimals in its low byte.
+#[must_use]
+pub fn token_state_bytes(id: u32, mint: &Pubkey, vault: &Pubkey, decimals: u32) -> Vec<u8> {
+    let mut b = vec![0u8; TOKEN_STATE_LEN];
+    b[0..4].copy_from_slice(&(AccountType::Token as u32).to_le_bytes());
+    b[4..8].copy_from_slice(&PROGRAM_VERSION.to_le_bytes());
+    b[8..40].copy_from_slice(mint.as_ref());
+    b[40..72].copy_from_slice(vault.as_ref());
+    b[72..76].copy_from_slice(&id.to_le_bytes());
+    b[76..80].copy_from_slice(&decimals.to_le_bytes());
+    b
+}
+
+/// The program's invoke/success frame around one `Program data:` line per
+/// report (each report = its Pod bytes).
+#[must_use]
+pub fn program_data_lines(reports: &[&[u8]]) -> Vec<String> {
+    let mut v = vec![format!("Program {PROGRAM_ID} invoke [1]")];
+    v.extend(reports.iter().map(|r| {
+        format!(
+            "{PROGRAM_DATA_PREFIX}{}",
+            base64::engine::general_purpose::STANDARD.encode(r)
+        )
+    }));
+    v.push(format!("Program {PROGRAM_ID} success"));
+    v
+}
+
+/// A `ClientPrimary` account (`PROGRAM_VERSION`) with header id 65, the
+/// tests' own client, and `records` (the pattern of `decode/client.rs`
+/// `synthetic_account`).
+#[must_use]
+pub fn client_primary_bytes(records: &[AssetRecord]) -> Vec<u8> {
+    let mut h = ClientPrimaryAccountHeader::zeroed();
+    h.id = ClientId(65);
+    h.assets_count = u32::try_from(records.len()).expect("records");
+    let mut b = bytemuck::bytes_of(&h).to_vec();
+    b[0..4].copy_from_slice(&(AccountType::ClientPrimary as u32).to_le_bytes());
+    b[4..8].copy_from_slice(&PROGRAM_VERSION.to_le_bytes());
+    for r in records {
+        b.extend_from_slice(bytemuck::bytes_of(r));
+    }
+    b
+}
+
+/// Instrument 0's `SpotClientInfos` account (`PROGRAM_VERSION`): the
+/// `SPOT_TRADE_HEADER_LEN` header (tag 12, version, `instr_id` 0 at 8) then
+/// `rows`, 64 B each.
+#[must_use]
+pub fn spot_client_infos_bytes(rows: &[SpotClientInfo]) -> Vec<u8> {
+    let mut b = vec![0u8; SPOT_TRADE_HEADER_LEN];
+    b[0..4].copy_from_slice(&(AccountType::SpotClientInfos as u32).to_le_bytes());
+    b[4..8].copy_from_slice(&PROGRAM_VERSION.to_le_bytes());
+    for r in rows {
+        b.extend_from_slice(bytemuck::bytes_of(r));
+    }
+    b
+}
+
+/// Mainnet instrument 0 with spot level-0 px `bid_raw` / `ask_raw` (spec
+/// §1.3; header `best_bid`/`best_ask` set alike). A zero px empties that
+/// ladder.
+#[must_use]
+pub fn instr_snapshot_with_tob(bid_raw: i64, ask_raw: i64) -> Vec<u8> {
+    let mut b = INSTR0_BIN.to_vec();
+    for (ladder, header_field, px) in [
+        (0, offset_of!(InstrAccountHeader, best_bid), bid_raw),
+        (1, offset_of!(InstrAccountHeader, best_ask), ask_raw),
+    ] {
+        let level0 = INSTR_HEADER_LEN + ladder * MARKET_DEPTH * 16;
+        b[level0..level0 + 8].copy_from_slice(&px.to_le_bytes());
+        b[header_field..header_field + 8].copy_from_slice(&px.to_le_bytes());
+    }
+    b
+}
+
+/// The `logs` of `tests/fixtures/<name>.json`.
+#[must_use]
+pub fn fixture_logs(name: &str) -> Vec<String> {
+    let path = format!("{}/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"));
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("fixture file"))
+            .expect("fixture json");
+    v["logs"]
+        .as_array()
+        .expect("logs array")
+        .iter()
+        .map(|l| l.as_str().expect("log line").to_string())
+        .collect()
+}
+
+struct Reader<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> &'a [u8] {
+        let s = &self.b[self.at..self.at + n];
+        self.at += n;
+        s
+    }
+
+    fn byte(&mut self) -> u8 {
+        self.take(1)[0]
+    }
+
+    fn shortvec(&mut self) -> usize {
+        let mut v = 0usize;
+        let mut shift = 0;
+        loop {
+            let b = self.byte();
+            v |= usize::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return v;
+            }
+            shift += 7;
+        }
+    }
+}
+
+/// The `NewSpotOrderData` of a sent transaction: a minimal v0 walk
+/// (signatures, 0x80, header, shortvec keys, blockhash, instructions) to
+/// the one Deriverse instruction whose 32-B data begins with tag 12.
+#[must_use]
+pub fn sent_new_spot_order(tx_b64: &str) -> NewSpotOrderData {
+    let tx = base64::engine::general_purpose::STANDARD
+        .decode(tx_b64)
+        .expect("tx base64");
+    let mut r = Reader { b: &tx, at: 0 };
+    let signatures = r.shortvec();
+    r.take(64 * signatures);
+    assert_eq!(r.byte(), 0x80, "v0 message prefix");
+    r.take(3);
+    let keys: Vec<Pubkey> = (0..r.shortvec())
+        .map(|_| Pubkey::new_from_array(r.take(32).try_into().expect("32")))
+        .collect();
+    r.take(32);
+    let program = Pubkey::from_str(PROGRAM_ID).expect("program id");
+    let mut found = Vec::new();
+    for _ in 0..r.shortvec() {
+        let program_index = usize::from(r.byte());
+        let accounts = r.shortvec();
+        r.take(accounts);
+        let len = r.shortvec();
+        let data = r.take(len);
+        if keys.get(program_index) == Some(&program) && data.len() == 32 && data[0] == 12 {
+            found.push(bytemuck::pod_read_unaligned::<NewSpotOrderData>(data));
+        }
+    }
+    assert_eq!(found.len(), 1, "exactly one NewSpotOrder instruction");
+    found[0]
+}

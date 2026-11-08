@@ -1,6 +1,8 @@
 //! Solana JSON-RPC transport (spec §2.1): HTTP client + WS subscription
 //! client. `SolanaRpc` is the mockable seam — `tx/send.rs`'s expiry test
-//! (M1a acceptance 7) and M1b's lifecycle tests run against a mock impl.
+//! (M1a acceptance 7) runs against a mock impl, and the execution-client
+//! tests (`tests/exec_client.rs`) against `tests/common/mod.rs`'s
+//! `ScriptedRpc`.
 
 pub mod http;
 pub mod ws;
@@ -16,19 +18,24 @@ pub struct SignatureStatus {
 }
 
 /// Send-error split (spec §1.6): a definitive RPC error response (preflight
-/// or program error; skip_preflight = false) is terminal — reason verbatim;
-/// a transport-level failure is UNKNOWN (the tx may have reached the leader)
-/// and resolves only via the Pending/expiry path (Invariant 5).
+/// or program error; skip_preflight = false) is terminal — reason verbatim,
+/// `err` the simulation's transaction error (`error.data.err`, as
+/// `SignatureStatus.err`) when the node returns one; a transport-level
+/// failure is UNKNOWN (the tx may have reached the leader) and resolves only
+/// via the Pending/expiry path (Invariant 5).
 #[derive(Debug)]
 pub enum SendError {
-    Definitive(String),
+    Definitive {
+        reason: String,
+        err: Option<serde_json::Value>,
+    },
     Transport(String),
 }
 
 impl std::fmt::Display for SendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Definitive(m) => write!(f, "definitive RPC reject: {m}"),
+            Self::Definitive { reason, .. } => write!(f, "definitive RPC reject: {reason}"),
             Self::Transport(m) => write!(f, "transport failure (outcome unknown): {m}"),
         }
     }
@@ -85,6 +92,10 @@ pub trait SolanaRpc: Send + Sync {
     /// `sendTransaction` (base64, skipPreflight = false).
     async fn send_transaction(&self, tx_base64: &str) -> Result<String, SendError>;
     /// `(slot, log_messages)` of a confirmed transaction; `Ok(None)` if the
-    /// node does not (yet) know the signature.
+    /// node does not (yet) know the signature. `meta.logMessages` is null when
+    /// the node did not record the transaction's logs (Solana JSON-RPC
+    /// `getTransaction`: `logMessages: <array|null>`); it reads as an empty
+    /// list, and an executed transaction's recorded logs are never empty
+    /// (each top-level instruction logs its `invoke`).
     async fn get_transaction(&self, signature: &str) -> anyhow::Result<Option<(u64, Vec<String>)>>;
 }

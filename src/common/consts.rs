@@ -28,8 +28,8 @@ pub const FALLBACK_RPC_HTTP_URL: &str = "https://api.mainnet-beta.solana.com";
 pub const MARKET_DEPTH: usize = 20;
 /// Price decimal factor: raw prices divide by DF (kit `constants.ts::DF`).
 pub const DF: i64 = 1_000_000_000;
-/// NT price precision implied by DF = 1e9.
-pub const PRICE_PRECISION: u8 = 9;
+/// NT price precision: DF's decimal places.
+pub const PRICE_PRECISION: u8 = DF.ilog10() as u8;
 /// Instrument account header length (kit `structure_models.ts`
 /// `InstrAccountHeaderModel.LENGTH`); compile-asserted against
 /// `size_of::<InstrAccountHeader>()` in decode/instr.rs.

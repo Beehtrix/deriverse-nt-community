@@ -16,9 +16,11 @@ use solana_pubkey::Pubkey;
 use crate::common::consts::{
     ADDRESS_LOOKUP_TABLE_PROGRAM, ASSOCIATED_TOKEN_PROGRAM, DRVS_AUTHORITY_SEED, INSTR_SNAPSHOT_LEN,
 };
+use crate::common::symbol::{spot_symbol, ticker_for_mint};
 use crate::decode::instr::decode_instr_account;
 use crate::decode::token::{decode_token_state, token_decimals, token_is_2022};
 use crate::rpc::SolanaRpc;
+use crate::tx::build::ResolvedLut;
 // Plan-drift note (recorded): at pinned tag v0.2.74 the enum lives under the
 // `account_type` submodule, not directly in `types` (types.rs:77/:118).
 use drv_models::state::types::account_type::AccountType;
@@ -61,6 +63,21 @@ pub fn instr_account_by_tag(
     buf[8..12].copy_from_slice(&asset_token_id.to_le_bytes());
     buf[12..].copy_from_slice(&crncy_token_id.to_le_bytes());
     Pubkey::find_program_address(&[&buf, drvs_authority.as_ref()], program_id).0
+}
+
+/// Instrument `meta`'s `SpotClientInfos` account (`AccountType` 12), the
+/// last account of both spot order contexts (`tx/build.rs`; kit
+/// `client-queries.ts:162–166`).
+#[must_use]
+pub fn spot_client_infos_address(dir: &VenueDirectory, meta: &InstrMeta) -> Pubkey {
+    instr_account_by_tag(
+        &dir.program_id,
+        dir.version,
+        AccountType::SpotClientInfos as u32,
+        meta.asset_token_id,
+        meta.crncy_token_id,
+        &dir.drvs_authority,
+    )
 }
 
 /// kit `account-helpers.ts:174–180` (findClientPrimaryAccount /
@@ -122,6 +139,8 @@ pub fn discriminator_memcmp_base58(tag: u32, version: u32) -> String {
 pub struct VenueToken {
     pub id: u32,
     pub mint: Pubkey,
+    /// `ticker_for_mint` of `mint`.
+    pub ticker: String,
     pub vault: Pubkey,
     pub decimals: u32,
     pub token2022: bool,
@@ -152,7 +171,9 @@ pub struct VenueDirectory {
 }
 
 /// Live discovery: token registry (tag 4) + instrument headers (tag 7,
-/// dataSlice = the 2344-byte snapshot region).
+/// dataSlice = the 2344-byte snapshot region). An instrument over a token
+/// the registry does not list, and every instrument whose symbol another
+/// instrument also builds, are skipped with a warning.
 pub async fn resolve_directory<R: SolanaRpc + ?Sized>(
     rpc: &R,
     program_id: &Pubkey,
@@ -193,6 +214,7 @@ pub async fn resolve_directory<R: SolanaRpc + ?Sized>(
             VenueToken {
                 id,
                 mint,
+                ticker: ticker_for_mint(&mint.to_string()),
                 vault,
                 decimals: token_decimals(&t),
                 token2022: token_is_2022(&t),
@@ -218,6 +240,15 @@ pub async fn resolve_directory<R: SolanaRpc + ?Sized>(
         let crncy_decs = h.crncy_token_decs_count;
         let maps_address = Pubkey::new_from_array(h.maps_address.to_bytes());
         let lut_address = Pubkey::new_from_array(h.lut_address.to_bytes());
+        if !(tokens.contains_key(&h.asset_token_id) && tokens.contains_key(&h.crncy_token_id)) {
+            log::warn!(
+                "deriverse: instrument {instr_id} (tokens {}/{}) is over a token outside the \
+                 directory: skipped",
+                h.asset_token_id,
+                h.crncy_token_id
+            );
+            continue;
+        }
         instruments.insert(
             instr_id,
             InstrMeta {
@@ -232,6 +263,35 @@ pub async fn resolve_directory<R: SolanaRpc + ?Sized>(
             },
         );
     }
+    let mut by_symbol: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    for m in instruments.values() {
+        let (asset, crncy) = (&tokens[&m.asset_token_id], &tokens[&m.crncy_token_id]);
+        by_symbol
+            .entry(spot_symbol(&asset.ticker, &crncy.ticker))
+            .or_default()
+            .push(m.instr_id);
+    }
+    for (symbol, ids) in by_symbol.into_iter().filter(|(_, ids)| ids.len() > 1) {
+        let mints = |i: u32| {
+            let m = &instruments[&i];
+            format!(
+                "{}/{}",
+                tokens[&m.asset_token_id].mint, tokens[&m.crncy_token_id].mint
+            )
+        };
+        for &i in &ids {
+            let j = *ids.iter().find(|&&j| j != i).expect("two or more ids");
+            log::warn!(
+                "deriverse: instruments {i} (mints {}) and {j} (mints {}) both build the \
+                 symbol {symbol}: {i} skipped",
+                mints(i),
+                mints(j)
+            );
+        }
+        for i in ids {
+            instruments.remove(&i);
+        }
+    }
     anyhow::ensure!(
         !instruments.is_empty(),
         "venue instrument list came back empty"
@@ -245,6 +305,29 @@ pub async fn resolve_directory<R: SolanaRpc + ?Sized>(
         community_account,
         tokens,
         instruments,
+    })
+}
+
+/// Resolve one instrument's address-lookup-table member list live (ALT
+/// layout: addresses start at byte 56, 32 B each). No data at the LUT
+/// address ⇒ an empty member list (uncompressed v0 is still a valid tx).
+pub async fn resolve_instrument_lut<R: SolanaRpc + ?Sized>(
+    rpc: &R,
+    meta: &InstrMeta,
+) -> anyhow::Result<ResolvedLut> {
+    let addresses = match rpc
+        .get_account_info(&meta.lut_address.to_string(), None)
+        .await?
+    {
+        Some((_slot, bytes)) if bytes.len() > 56 => bytes[56..]
+            .chunks_exact(32)
+            .map(|c| Pubkey::new_from_array(c.try_into().expect("32")))
+            .collect(),
+        _ => Vec::new(),
+    };
+    Ok(ResolvedLut {
+        address: meta.lut_address,
+        addresses,
     })
 }
 

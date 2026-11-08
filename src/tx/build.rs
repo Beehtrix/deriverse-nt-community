@@ -28,7 +28,7 @@ use crate::common::consts::{
 };
 use crate::tx::accounts::{
     associated_token_address, instr_account_by_tag, lookup_table_address, program_token_account,
-    VenueContext,
+    spot_client_infos_address, VenueContext,
 };
 
 // ── Wire scaling (kit: Math.round(price*DF), Math.round(qty*10^decs)) ──
@@ -156,6 +156,10 @@ pub struct DepositArgs {
     pub custom_id: i64,
 }
 
+/// The index of `venue_ixs[0]` in a [`TxBuilder::build_signed_tx`]
+/// transaction: the ComputeBudget instructions precede it.
+pub const FIRST_VENUE_IX: u8 = 2;
+
 pub struct TxBuilder<'a> {
     pub ctx: &'a VenueContext,
     pub compute_unit_limit: u32,
@@ -193,7 +197,7 @@ impl TxBuilder<'_> {
             AccountMeta::w(by_tag(AccountType::SpotAskOrders)),
             AccountMeta::w(by_tag(AccountType::SpotLines)),
             AccountMeta::w(m.maps_address),
-            AccountMeta::w(by_tag(AccountType::SpotClientInfos)),
+            AccountMeta::w(spot_client_infos_address(d, m)),
         ])
     }
 
@@ -226,7 +230,7 @@ impl TxBuilder<'_> {
             AccountMeta::w(by_tag(orders)),
             AccountMeta::w(by_tag(AccountType::SpotLines)),
             AccountMeta::w(m.maps_address),
-            AccountMeta::w(by_tag(AccountType::SpotClientInfos)),
+            AccountMeta::w(spot_client_infos_address(d, m)),
         ])
     }
 
@@ -439,7 +443,7 @@ impl TxBuilder<'_> {
         bytemuck::bytes_of(&data).to_vec()
     }
 
-    fn compute_budget_ixs(&self) -> anyhow::Result<[Instruction; 2]> {
+    fn compute_budget_ixs(&self) -> anyhow::Result<[Instruction; FIRST_VENUE_IX as usize]> {
         let program_id = Pubkey::from_str(COMPUTE_BUDGET_PROGRAM)?;
         let mut limit = vec![2u8]; // SetComputeUnitLimit
         limit.extend_from_slice(&self.compute_unit_limit.to_le_bytes());

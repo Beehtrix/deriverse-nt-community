@@ -1,0 +1,30 @@
+{
+  "signature": "o3yEiKuDE8gDpGA3vMPR8Rdh5HW9rGfQUCcqFSMRE4hrQX6dQ5asUgks4wRHuDrGrBZez8ZgVSRHYQ68LU9NP5Y",
+  "source": "sendTransaction JSON-RPC error member, mainnet 2026-10-21T22:12:33Z (drv-exec-live rung A). message and data.logs verbatim from the run's OrderRejected reason; data.err in the RpcSimulateTransactionResult shape (checked against a live simulateTransaction value.err), the structured form of the message's InstructionError(2, Custom(0xd2))",
+  "error": {
+    "code": -32002,
+    "message": "Transaction simulation failed: Error processing Instruction 2: custom program error: 0xd2",
+    "data": {
+      "err": {
+        "InstructionError": [
+          2,
+          {
+            "Custom": 210
+          }
+        ]
+      },
+      "logs": [
+        "Program ComputeBudget111111111111111111111111111111 invoke [1]",
+        "Program ComputeBudget111111111111111111111111111111 success",
+        "Program ComputeBudget111111111111111111111111111111 invoke [1]",
+        "Program ComputeBudget111111111111111111111111111111 success",
+        "Program DRVSpZ2YUYYKgZP8XtLhAGtT1zYSCKzeHfb4DgRnrgqD invoke [1]",
+        "Program data: CgEAAEEAAADz3dwFAAAAAAAtMQEAAAAAgGnr1hcAAAAAAAAA0TjZagq32BEAAAAA",
+        "Program log: {\"code\":210,\"location\":{\"file\":\"src/program/processor/new_spot_order.rs\",\"line\":359},\"msg\":\"No Trade (IOC)\"}",
+        "Program DRVSpZ2YUYYKgZP8XtLhAGtT1zYSCKzeHfb4DgRnrgqD consumed 19538 of 399700 compute units",
+        "Program DRVSpZ2YUYYKgZP8XtLhAGtT1zYSCKzeHfb4DgRnrgqD failed: custom program error: 0xd2"
+      ],
+      "unitsConsumed": 19538
+    }
+  }
+}

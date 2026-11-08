@@ -2,7 +2,8 @@
 //! (pacifica precedent). Every call POSTs a `{"jsonrpc":"2.0",...}` envelope
 //! to the configured `rpc_url`. A JSON-RPC `error` member on
 //! `sendTransaction` maps to `SendError::Definitive` with the RPC error
-//! string verbatim (spec §1.6); every other transport/HTTP failure maps to
+//! string verbatim (spec §1.6) and the simulation's transaction error;
+//! every other transport/HTTP failure maps to
 //! `SendError::Transport` (send) or `anyhow` errors (reads).
 
 use std::collections::HashMap;
@@ -107,6 +108,28 @@ fn rpc_error_text(err: &Value) -> String {
     err.get("message")
         .and_then(Value::as_str)
         .map_or_else(|| err.to_string(), ToString::to_string)
+}
+
+/// A `sendTransaction` JSON-RPC `error` member: the node's definitive
+/// answer (preflight/program error under skip_preflight = false). The
+/// simulation logs (`error.data.logs`) carry the program's own formatted
+/// message (e.g. the InvalidPrice acceptable range) — appended so the reject
+/// reason stays actionable verbatim; `error.data.err` is the simulation's
+/// transaction error.
+#[must_use]
+pub fn definitive_reject(err: &Value) -> SendError {
+    let mut reason = rpc_error_text(err);
+    if let Some(logs) = err["data"]["logs"].as_array() {
+        for line in logs.iter().filter_map(Value::as_str) {
+            reason.push_str("\n  ");
+            reason.push_str(line);
+        }
+    }
+    let tx_err = &err["data"]["err"];
+    SendError::Definitive {
+        reason,
+        err: (!tx_err.is_null()).then(|| tx_err.clone()),
+    }
 }
 
 fn data_slice_json(ds: Option<(u64, u64)>) -> Value {
@@ -315,19 +338,7 @@ impl SolanaRpc for DeriverseRpcClient {
         let v: Value = serde_json::from_slice(&resp.body)
             .map_err(|e| SendError::Transport(format!("decode: {e}")))?;
         if let Some(err) = v.get("error") {
-            // A structured JSON-RPC error IS the node's definitive answer
-            // (preflight/program error under skip_preflight = false). The
-            // simulation logs (error.data.logs) carry the program's own
-            // formatted message (e.g. the InvalidPrice acceptable range) —
-            // append them so the reject reason stays actionable verbatim.
-            let mut reason = rpc_error_text(err);
-            if let Some(logs) = err["data"]["logs"].as_array() {
-                for line in logs.iter().filter_map(Value::as_str) {
-                    reason.push_str("\n  ");
-                    reason.push_str(line);
-                }
-            }
-            return Err(SendError::Definitive(reason));
+            return Err(definitive_reject(err));
         }
         v.get("result")
             .and_then(Value::as_str)
@@ -404,6 +415,37 @@ mod tests {
             rpc_error_text(&err),
             "Transaction simulation failed: Blockhash not found"
         );
+    }
+
+    /// The live rung-A preflight reject: the reason is the message plus the
+    /// simulation logs, `err` the structured `data.err`.
+    #[test]
+    fn definitive_reject_carries_the_simulation_error() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/send_reject_o3yEiKuD.json"
+        ))
+        .unwrap();
+        let SendError::Definitive { reason, err } = definitive_reject(&fixture["error"]) else {
+            panic!("expected Definitive");
+        };
+        assert_eq!(err, Some(json!({"InstructionError": [2, {"Custom": 210}]})));
+        assert!(
+            reason.starts_with(
+                "Transaction simulation failed: Error processing Instruction 2: \
+                 custom program error: 0xd2\n  Program ComputeBudget"
+            ),
+            "{reason}"
+        );
+        assert!(
+            reason.ends_with("failed: custom program error: 0xd2"),
+            "{reason}"
+        );
+        let SendError::Definitive { err, .. } =
+            definitive_reject(&json!({"code": -32002, "message": "Blockhash not found"}))
+        else {
+            panic!("expected Definitive");
+        };
+        assert_eq!(err, None);
     }
 
     /// M1b review (critical): the expiry proving re-check MUST be the

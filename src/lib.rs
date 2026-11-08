@@ -4,13 +4,16 @@
 //! signed v0 transaction, and fills are decoded from own-transaction logs
 //! confirmed by signature polling (spec §1.1).
 //!
-//! M1a scope: transport substrate (`rpc/`, `decode/`, `tx/`) + data client,
-//! live-validated on mainnet spot. Execution client + Python layer are M1b.
+//! M1a: transport substrate (`rpc/`, `decode/`, `tx/`) + data client,
+//! live-validated on mainnet spot. M1c: `execution`, the spot execution
+//! client, IOC-only (spec §1.4, §1.8, §1.9, §2.4). Perp execution + the
+//! Python layer are M1b.
 
 pub mod common;
 pub mod config;
 pub mod data;
 pub mod decode;
+pub mod execution;
 pub mod factories;
 pub mod rpc;
 pub mod tx;

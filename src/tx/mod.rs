@@ -6,4 +6,5 @@
 
 pub mod accounts;
 pub mod build;
+pub mod keys;
 pub mod send;

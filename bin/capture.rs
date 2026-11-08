@@ -1,8 +1,12 @@
-//! Fixture capture (M1a acceptance 3): fetch the WSOL/USDC (instr 0)
-//! account's 2344-byte snapshot region from the default mainnet RPC and
-//! write it (+ sidecar) under tests/fixtures/. Read-only; no credentials.
+//! Fixture capture, read-only, default mainnet RPC, no credentials; writes
+//! the bytes + a sidecar under tests/fixtures/.
+//! - `--account instr` (default; M1a acceptance 3): the WSOL/USDC (instr 0)
+//!   account's 2344-byte snapshot region → `instr{i}_mainnet.{bin,json}`.
+//! - `--account spot-client-infos` (M1c, spec §1.8): instr `i`'s whole
+//!   `SpotClientInfos` account → `spot_client_infos_instr{i}.{bin,json}`.
 //!
-//! Usage: drv-capture [--instr 0] [--out-dir crates/adapters/deriverse/tests/fixtures]
+//! Usage: drv-capture [--account instr|spot-client-infos] [--instr 0]
+//!                    [--out-dir crates/adapters/deriverse/tests/fixtures]
 
 use std::str::FromStr;
 
@@ -12,8 +16,9 @@ use nautilus_deriverse::common::consts::{INSTR_SNAPSHOT_LEN, PROGRAM_ID, PROGRAM
 use nautilus_deriverse::common::enums::Commitment;
 use nautilus_deriverse::config::DeriverseDataClientConfig;
 use nautilus_deriverse::decode::instr::decode_instr_account;
+use nautilus_deriverse::decode::spot::spot_client_info;
 use nautilus_deriverse::rpc::{DeriverseRpcClient, SolanaRpc};
-use nautilus_deriverse::tx::accounts::resolve_directory;
+use nautilus_deriverse::tx::accounts::{resolve_directory, spot_client_infos_address};
 
 fn arg(name: &str, default: &str) -> String {
     let args: Vec<String> = std::env::args().collect();
@@ -27,8 +32,13 @@ fn arg(name: &str, default: &str) -> String {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     env_logger::init();
+    let account = arg("--account", "instr");
     let instr_id: u32 = arg("--instr", "0").parse()?;
     let out_dir = arg("--out-dir", "crates/adapters/deriverse/tests/fixtures");
+    anyhow::ensure!(
+        account == "instr" || account == "spot-client-infos",
+        "--account must be instr or spot-client-infos, got {account}"
+    );
     let cfg = DeriverseDataClientConfig::default();
     let rpc = DeriverseRpcClient::new(
         cfg.effective_rpc_url(),
@@ -42,6 +52,33 @@ async fn main() -> anyhow::Result<()> {
         .instruments
         .get(&instr_id)
         .ok_or_else(|| anyhow::anyhow!("instr {instr_id} not found on mainnet"))?;
+
+    if account == "spot-client-infos" {
+        let pubkey = spot_client_infos_address(&dir, meta);
+        let (slot, bytes) = rpc
+            .get_account_info(&pubkey.to_string(), None)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("spot client infos account {pubkey} missing"))?;
+        // Sanity before writing: tag, version, instr_id and row 0 decode.
+        spot_client_info(&bytes, PROGRAM_VERSION, instr_id, 0)?;
+        std::fs::write(
+            format!("{out_dir}/spot_client_infos_instr{instr_id}.bin"),
+            &bytes,
+        )?;
+        std::fs::write(
+            format!("{out_dir}/spot_client_infos_instr{instr_id}.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "len": bytes.len(),
+                "instr_id": instr_id,
+            }))?,
+        )?;
+        println!(
+            "captured spot client infos of instr {instr_id} ({pubkey}): {} bytes at slot {slot}",
+            bytes.len()
+        );
+        return Ok(());
+    }
+
     let (slot, bytes) = rpc
         .get_account_info(
             &meta.account.to_string(),
@@ -62,8 +99,6 @@ async fn main() -> anyhow::Result<()> {
             "pubkey": meta.account.to_string(),
             "slot": slot,
             "len": bytes.len(),
-            "captured_at_unix": std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?.as_secs(),
             "asset_decs": meta.asset_decs,
         }))?,
     )?;

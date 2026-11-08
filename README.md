@@ -79,6 +79,27 @@ project. There is no hosted API reference. Also worth a look: the
   confirms. Fees, priority fees and confirmation latency behave like any Solana
   transaction, which is why this adapter exposes compute and priority-fee
   settings.
+- **Token decimals.** WSOL carries 9 decimals and USDC 6 (instrument 0's
+  mainnet capture, `tests/fixtures/instr0_kit_decode.json`), and the venue
+  admits 4 to 9 (`drv-models` `MIN_DECS_COUNT` / `MAX_DECS_COUNT`;
+  `drv-errors` `InvalidDecsCount`, custom error 289). This adapter caps a
+  currency's precision and an instrument's size precision at 9
+  (`token_currency` in `src/common/symbol.rs`, `instrument_from_meta` in
+  `src/data.rs`). The cap does not refuse: past 9 decimals, Nautilus would
+  banker's-round the extra digits away. The venue's bound keeps it from
+  engaging.
+- **Listing is permissionless.** Any wallet can list a spot instrument. The
+  venue's `new_instrument` instruction takes one signer, any client, and
+  records it as the instrument's `creator` (`drv-models`
+  `InstrAccountHeader`: "can be any client"); only a pair with the venue's
+  DRVS token needs the admin (`drv-errors` `NonAdminDrvsInstr`, custom error
+  287). This adapter names a token outside its curated WSOL/USDC table
+  `MINT` plus the mint's first four characters (`ticker_for_mint` in
+  `src/common/symbol.rs`), so two listed mints that share those four
+  characters get one ticker. The venue directory drops every instrument
+  whose symbol another instrument also builds, with a warning naming both,
+  so each instrument it holds has its own `InstrumentId`. The account-state
+  read logs a warning when two tokens share a currency code.
 
 ## What the adapter does today
 
@@ -97,26 +118,32 @@ Because Deriverse has no gateway, this adapter speaks Solana directly:
 |---|---|
 | Transport substrate (`rpc/`, `decode/`, `tx/`) | **Live-proven on Solana mainnet** — golden-gated signing, live soak, live order round-trip |
 | Market-data client (`data.rs`, `factories.rs`) | **Live-proven on Solana mainnet**, wired into Nautilus |
-| Order execution **through Nautilus** | **Not yet available.** No `ExecutionClient` is implemented |
+| Order execution **through Nautilus**, spot | **Live-proven on Solana mainnet** — IOC-only. See [Execution](#execution) below |
+| Order execution, resting orders (GTC LIMIT, post-only, reduce-only, modify, cancel) | **Not implemented** — rejected locally, nothing sent |
 | Perpetual futures | Fixture-proven, waiting on the venue's perp launch |
 | Python bindings | Not started |
 
-The gap worth being explicit about: you can feed Deriverse data into a Nautilus
-strategy today, but calling `submit_order(...)` in that strategy will not send
-an order to Deriverse, because nothing is registered to route it there. A
-Nautilus `ExecutionClient` is the next milestone.
+What `submit_order(...)` does today: for a spot instrument, a LIMIT order
+whose time in force is IOC, or a MARKET order whose time in force is IOC or
+GTC (Nautilus's default for MARKET), reaches Deriverse as an IOC — the
+`ExecutionClient` builds and signs a Solana transaction, sends it, and
+resolves the fill (or non-fill) from that transaction's own logs. Everything
+else a strategy might try — a LIMIT order with any other time in force,
+post-only, reduce-only, a MARKET order with any other time in force, `quote_quantity`,
+or a perpetual instrument — is rejected locally, before a transaction is ever
+built, with a `DERIVERSE_*` reason string your strategy can match on. The
+[`execution` module's doc comment](src/execution.rs) is the exact mapping:
+every outcome, its Nautilus events, and what gets logged.
 
-That gap is in the Nautilus wiring, not in the ability to trade. The
-transaction layer underneath — `tx`, `rpc`, `decode` — is a complete, directly
-usable Rust API in its own right: build an order, sign it, send it, confirm
-it, decode the result, with no Nautilus node involved at all. It is what
-`drv-spot-order` itself calls, and it is what is live-proven on mainnet in the
-status table above. If you want programmatic order placement before the
-`ExecutionClient` lands, call these modules directly — `drv-spot-order`'s
-source is the reference for how.
+The transaction layer underneath — `tx`, `rpc`, `decode` — is also a
+complete, directly usable Rust API in its own right, independent of
+Nautilus: build an order, sign it, send it, confirm it, decode the result.
+It is what `drv-spot-order` and the `ExecutionClient` both call.
 
-Verified current as of 2026-09-08 against `drv-models` `v0.2.74` and
-`@deriverse/kit` `1.0.76`.
+Verified current as of 2026-10-21 against `drv-models` `v0.2.74` and
+`@deriverse/kit` `1.0.76` — including the on-chain program itself, confirmed
+by real (not simulated) transactions in the mainnet run described under
+[Execution](#execution) below.
 
 ## Adding Deriverse to your Nautilus node
 
@@ -187,10 +214,18 @@ Every field is optional and defaults to Deriverse mainnet:
 | `reconcile_interval_secs` | — | How often to re-fetch a snapshot and check it against the live feed |
 | `staleness_threshold_slots` | — | How many slots without an update before the feed is flagged stale |
 
-Any Solana RPC provider that supports `accountSubscribe` will work. The default
-endpoint is Deriverse's own. A private or paid endpoint is worth considering for
-production — public RPCs rate-limit aggressively, and this adapter holds a
-long-lived subscription.
+`rpc_url`, here and in the exec config, carries no credential: no key in its
+path or query. A keyed provider, if one is ever supported, authenticates by
+header, in a later milestone.
+
+An endpoint works when it takes no credential in its URL and serves
+`accountSubscribe`, `getProgramAccounts` with `memcmp` and `dataSlice` (the
+directory read at connect), and transaction history: `getTransaction` and
+`getSignatureStatuses` with `searchTransactionHistory` (the confirm and expiry
+reads). A node without history answers both with `TransactionHistoryNotAvailable`
+(Agave `rpc/src/rpc.rs`, `check_if_transaction_history_enabled`), so an order
+whose transaction passes preflight never reaches a terminal event. The default endpoint is Deriverse's
+own, and it serves all four.
 
 ```rust
 let data_config = DeriverseDataClientConfig {
@@ -204,10 +239,30 @@ let data_config = DeriverseDataClientConfig {
 
 Placing orders needs a funded Solana wallet and an activated Deriverse account.
 
-Note where these orders go: **not** through Nautilus. As the status table above
-says, there is no `ExecutionClient` yet, so a wallet configured here is used by
-this crate's own transaction layer and by the `drv-spot-order` binary — not by
-`submit_order(...)` in a strategy.
+As the status table above says, this is spot, IOC-only: a LIMIT IOC order,
+or a MARKET order with time in force IOC or GTC, submitted through
+`submit_order(...)` in a strategy, reaches the venue as an IOC. The
+`ExecutionClient` registers a Nautilus **Cash** account — no margin or
+leverage accounting on the Nautilus side, matching spot. A LIMIT order with
+any other time in force, post-only, reduce-only, and the resting-order
+lifecycle (modify, cancel, maker fills) are not implemented —
+a strategy that tries one gets a local `OrderRejected`,
+`OrderModifyRejected` or `OrderCancelRejected`, with nothing sent to the
+venue. The same wallet is also used directly by the `drv-spot-order` binary
+and this crate's own transaction layer, with no Nautilus node involved.
+
+A fill arrives as one or more `OrderFilled` events, read straight out of
+your own confirmed transaction's logs. An IOC that matches nothing comes
+back as `OrderCanceled` with no venue order id — the venue fails the
+instruction itself with its own `NoTradeIOC` error rather than letting an
+empty order rest — and a transaction that falls off its blockhash before
+confirming resolves the same way, `OrderCanceled`, once the expiry is
+proven. The [`execution` module's doc comment](src/execution.rs) has the
+exact event sequence for every outcome.
+
+This path was accepted live on Solana mainnet: a small IOC buy that filled,
+a MARKET sell that closed the position back out, and an IOC sent where
+nothing could match, which canceled cleanly with no funds moved.
 
 #### 4. Set up your wallet
 
@@ -227,9 +282,11 @@ cargo run --bin drv-setup -- keygen --keypair ~/.config/deriverse/hot.json
 cargo run --bin drv-setup -- check --keypair ~/.config/deriverse/hot.json
 
 # 3. One-time: create your Deriverse client accounts and make a first deposit.
-#    Both happen in a single instruction.
+#    Both happen in a single instruction. init-deposit takes at most 11 USDC
+#    (0 < usdc <= 11, the mainnet dust budget) and refuses more before it
+#    loads the key.
 cargo run --bin drv-setup -- init-deposit \
-    --keypair ~/.config/deriverse/hot.json --usdc 100
+    --keypair ~/.config/deriverse/hot.json --usdc 10
 ```
 
 Step 3 is not optional bookkeeping — on Deriverse your account *becomes* active
@@ -246,7 +303,8 @@ config at it:
 use nautilus_deriverse::config::DeriverseExecClientConfig;
 
 let exec_config = DeriverseExecClientConfig {
-    keypair_path: Some("~/.config/deriverse/hot.json".into()),
+    // Absolute: the loader does no `~` expansion.
+    keypair_path: Some("/home/you/.config/deriverse/hot.json".into()),
     market_slippage_bps: 50,
     ..Default::default()
 };
@@ -259,8 +317,27 @@ real funds, so fund it with what you are willing to have exposed.
 Other exec-config fields: `priority_fee_microlamports` and
 `compute_unit_limit` (Solana fee/compute budget), `blockhash_refresh_secs` and
 `signature_poll_interval_ms` (transaction lifecycle timing),
-`market_slippage_bps` (MARKET orders are sent as bounded crossing limits — this
-sets the bound), and `leverage` (1–100, or `None` for the venue maximum).
+`market_slippage_bps` (there is no native MARKET order on Deriverse — every
+MARKET order is actually sent as an IOC limit order, priced at a bound away
+from the top of book; this field sets how far), and `leverage` (1–100, or
+`None` for the venue maximum).
+
+**Node config.** This client never gives up on an order in flight: it polls
+until the transaction confirms or its expiry is proven, and it keeps polling
+through RPC failures. Expiry is proven in the chain's own units, not on a
+clock: the block height passes the transaction's `last_valid_block_height`
+(about 150 blocks after its blockhash), and then a ledger-backed status read
+from a node 512 slots or more past the slot at which that height was read,
+far enough that every block the transaction could have landed in is rooted,
+still finds no transaction. That is a few minutes at mainnet slot times.
+
+Your node's `LiveExecEngineConfig` has its own in-flight timeout,
+`inflight_check_threshold_ms × inflight_check_retries`, and that one can
+detach: when it runs out, the node rejects the order (`INFLIGHT_TIMEOUT`)
+while this client may still resolve it, and a late `OrderAccepted` or
+`OrderFilled` then reaches an order the node has already closed. Size that
+product above the proof time plus the longest RPC outage you are willing to
+ride out.
 
 ## Using Deriverse from a Nautilus strategy
 
@@ -299,15 +376,18 @@ sides.
 
 **What is not implemented**, so you know not to reach for it: trade ticks, order
 book deltas or snapshots, bars, and instrument discovery. Subscribing to those
-will not produce data. As noted above, order submission through Nautilus is not
-available either.
+will not produce data. Order submission through Nautilus is covered in
+[Execution](#execution) above — spot, IOC-only; this example only implements
+`DataActor`, so it has no `submit_order` to call. `drv-exec-live`, in this
+crate's `bin/`, is a complete, working example of submitting an order through
+the `ExecutionClient` outside of a strategy.
 
 The node handles `connect` / `disconnect` / `start` / `stop` / `reset` for you
 as part of its lifecycle; you do not call them yourself.
 
 ## Operator tools
 
-Four binaries ship with the crate. The first two are read-only and safe to run
+Five binaries ship with the crate. The first two are read-only and safe to run
 against mainnet at any time:
 
 | Binary | What it does |
@@ -317,7 +397,8 @@ against mainnet at any time:
 | `drv-probe soak --minutes N` | Runs the real data client for N minutes and verifies quote monotonicity and reconciliation |
 | `drv-capture` | Saves an instrument account snapshot into `tests/fixtures/` |
 | `drv-setup` | Wallet onboarding — `keygen`, `check`, `init-deposit` (**sends transactions**) |
-| `drv-spot-order` | Attended spot order place/cancel (**sends transactions**) |
+| `drv-spot-order` | Attended spot order place/cancel, bypassing Nautilus (**sends transactions**) |
+| `drv-exec-live` | Attended harness that submits a spot IOC order through the `ExecutionClient` itself — the worked reference for driving it outside a strategy (**sends transactions**) |
 
 ```sh
 cargo run --bin drv-probe -- version

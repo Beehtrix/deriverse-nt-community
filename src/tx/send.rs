@@ -32,7 +32,8 @@ pub enum TxOutcome {
 }
 
 /// submit_and_confirm's result: transport outcome or a definitive RPC
-/// reject (reason VERBATIM — spec §1.6). `Confirmed.err` as on `TxOutcome`.
+/// reject (reason VERBATIM — spec §1.6). `Confirmed.err` as on `TxOutcome`;
+/// `Rejected.err` is the simulation's transaction error in the same form.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SubmitOutcome {
     Confirmed {
@@ -43,7 +44,17 @@ pub enum SubmitOutcome {
     Expired,
     Rejected {
         reason: String,
+        err: Option<String>,
     },
+}
+
+impl From<TxOutcome> for SubmitOutcome {
+    fn from(outcome: TxOutcome) -> Self {
+        match outcome {
+            TxOutcome::Confirmed { slot, logs, err } => Self::Confirmed { slot, logs, err },
+            TxOutcome::Expired => Self::Expired,
+        }
+    }
 }
 
 /// Session-local record for one sent transaction (spec §1.5). `venue_order_id`
@@ -56,11 +67,25 @@ pub struct TxRecord {
     pub last_valid_block_height: u64,
 }
 
-/// Insert-before-send / prune-on-terminal-only map (Invariant 11). Keyed
-/// generically: bins key by a local label now; M1b keys by ClientOrderId.
+/// Insert-before-send map (Invariant 11). Keyed generically: bins key by a
+/// local label; the execution client keys by `ClientOrderId`. A record
+/// marked terminal stays, refusing its signature, until a block-height read
+/// passes its `last_valid_block_height`; a record not marked terminal stays
+/// until it is pruned by key.
 #[derive(Debug, Default)]
 pub struct TxLedger<K: Eq + Hash + Clone> {
-    inner: Mutex<HashMap<K, TxRecord>>,
+    /// Each record, and whether it is marked terminal.
+    inner: Mutex<HashMap<K, (TxRecord, bool)>>,
+}
+
+/// Solana `MAX_PROCESSING_AGE` (spec §4): a `getLatestBlockhash` answer's
+/// `last_valid_block_height` is the answering bank's block height plus this.
+const MAX_PROCESSING_AGE: u64 = 150;
+
+/// Drop every terminal record whose `last_valid_block_height` is below
+/// `block_height`, a block height read.
+fn drop_passed<K>(inner: &mut HashMap<K, (TxRecord, bool)>, block_height: u64) {
+    inner.retain(|_, (r, terminal)| !*terminal || r.last_valid_block_height >= block_height);
 }
 
 impl<K: Eq + Hash + Clone> TxLedger<K> {
@@ -71,26 +96,79 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
         }
     }
 
-    /// MUST be called before the send hits the wire (Invariant 11).
-    pub fn insert_before_send(&self, key: K, record: TxRecord) {
-        self.inner.lock().expect("ledger lock").insert(key, record);
+    /// MUST be called before the send hits the wire (Invariant 11). The
+    /// record's blockhash read shows block height `last_valid_block_height −
+    /// MAX_PROCESSING_AGE`; the terminal records that height passed are
+    /// pruned first. `Err(holder)`, nothing inserted: another key's record,
+    /// terminal or not, holds the same signature (an identical
+    /// transaction). The prune, the check and the insert share one lock.
+    pub fn insert_before_send(&self, key: K, record: TxRecord) -> Result<(), K> {
+        let mut inner = self.inner.lock().expect("ledger lock");
+        drop_passed(
+            &mut inner,
+            record
+                .last_valid_block_height
+                .saturating_sub(MAX_PROCESSING_AGE),
+        );
+        if let Some(holder) = inner
+            .iter()
+            .find(|(k, (r, _))| **k != key && r.signature == record.signature)
+            .map(|(k, _)| k.clone())
+        {
+            return Err(holder);
+        }
+        inner.insert(key, (record, false));
+        Ok(())
     }
 
     pub fn bind_order_id(&self, key: &K, venue_order_id: i64) {
-        if let Some(r) = self.inner.lock().expect("ledger lock").get_mut(key) {
+        if let Some((r, _)) = self.inner.lock().expect("ledger lock").get_mut(key) {
             r.venue_order_id = Some(venue_order_id);
         }
     }
 
-    /// Prune ONLY on terminal outcomes (confirmed full fill, confirmed
-    /// cancel, expiry, definite reject) — never on intermediate status.
+    /// Mark the key's record terminal: [`Self::entries`] omits it, and it
+    /// stays until a block-height read passes its `last_valid_block_height`.
+    pub fn mark_terminal(&self, key: &K) {
+        if let Some((_, terminal)) = self.inner.lock().expect("ledger lock").get_mut(key) {
+            *terminal = true;
+        }
+    }
+
+    /// A block height read at `block_height`: every terminal record whose
+    /// `last_valid_block_height` is below it is pruned.
+    pub fn prune_passed(&self, block_height: u64) {
+        drop_passed(&mut self.inner.lock().expect("ledger lock"), block_height);
+    }
+
+    /// Remove the key's record.
     pub fn prune_terminal(&self, key: &K) -> Option<TxRecord> {
-        self.inner.lock().expect("ledger lock").remove(key)
+        self.inner
+            .lock()
+            .expect("ledger lock")
+            .remove(key)
+            .map(|(r, _)| r)
     }
 
     #[must_use]
     pub fn get(&self, key: &K) -> Option<TxRecord> {
-        self.inner.lock().expect("ledger lock").get(key).cloned()
+        self.inner
+            .lock()
+            .expect("ledger lock")
+            .get(key)
+            .map(|(r, _)| r.clone())
+    }
+
+    /// Every entry not marked terminal, in no particular order.
+    #[must_use]
+    pub fn entries(&self) -> Vec<(K, TxRecord)> {
+        self.inner
+            .lock()
+            .expect("ledger lock")
+            .iter()
+            .filter(|(_, (_, terminal))| !terminal)
+            .map(|(k, (r, _))| (k.clone(), r.clone()))
+            .collect()
     }
 
     #[must_use]
@@ -106,13 +184,13 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
 
 /// Blockhash cache (spec §1.6): refreshed every `refresh_secs`; each caller
 /// pins the `last_valid_block_height` it was signed against.
-pub struct BlockhashCache<R: SolanaRpc> {
+pub struct BlockhashCache<R: SolanaRpc + ?Sized> {
     rpc: Arc<R>,
     refresh_secs: u64,
     cell: Mutex<Option<(std::time::Instant, String, u64)>>,
 }
 
-impl<R: SolanaRpc> BlockhashCache<R> {
+impl<R: SolanaRpc + ?Sized> BlockhashCache<R> {
     #[must_use]
     pub fn new(rpc: Arc<R>, refresh_secs: u64) -> Self {
         Self {
@@ -143,12 +221,12 @@ impl<R: SolanaRpc> BlockhashCache<R> {
 /// rooted-vs-bank lag between nodes.
 pub const ROOTING_MARGIN_SLOTS: u64 = 512;
 
-pub struct TxSender<R: SolanaRpc> {
+pub struct TxSender<R: SolanaRpc + ?Sized> {
     pub rpc: Arc<R>,
     pub poll_interval_ms: u64,
 }
 
-impl<R: SolanaRpc> TxSender<R> {
+impl<R: SolanaRpc + ?Sized> TxSender<R> {
     /// Send, then poll to a terminal outcome. Error taxonomy (spec §1.6):
     /// - definitive RPC error response → `Rejected` (reason verbatim);
     /// - transport-level send failure → the tx may have reached the leader:
@@ -163,29 +241,28 @@ impl<R: SolanaRpc> TxSender<R> {
             Ok(sig) => {
                 anyhow::ensure!(sig == signature, "node echoed foreign signature: {sig}");
             }
-            Err(SendError::Definitive(reason)) => return Ok(SubmitOutcome::Rejected { reason }),
+            Err(SendError::Definitive { reason, err }) => {
+                let err = err.as_ref().map(ToString::to_string);
+                return Ok(SubmitOutcome::Rejected { reason, err });
+            }
             Err(SendError::Transport(e)) => {
                 log::warn!(
                     "deriverse send transport failure ({e}); outcome unknown — polling to expiry"
                 );
             }
         }
-        match self
+        Ok(self
             .poll_to_outcome(&signature, last_valid_block_height)
-            .await?
-        {
-            TxOutcome::Confirmed { slot, logs, err } => {
-                Ok(SubmitOutcome::Confirmed { slot, logs, err })
-            }
-            TxOutcome::Expired => Ok(SubmitOutcome::Expired),
-        }
+            .await
+            .into())
     }
 
     /// Poll `getSignatureStatuses` until `confirmed`/`finalized` (then fetch
     /// logs via `getTransaction`) or until expiry is PROVEN, in like units:
     /// `getEpochInfo` shows `block_height > last_valid_block_height`
-    /// (height vs height, one node — its `absoluteSlot` recorded as
-    /// slot_A), then a ledger-backed status re-check answered by a node at
+    /// (height vs height, one node — its `absoluteSlot` recorded once, as
+    /// slot_A, and the height not read again), then a ledger-backed status
+    /// re-check, in that iteration or a later one, answered by a node at
     /// `context.slot ≥ slot_A + ROOTING_MARGIN_SLOTS` (slot vs slot) comes
     /// back absent. Never expires early.
     ///
@@ -204,17 +281,22 @@ impl<R: SolanaRpc> TxSender<R> {
     /// polling.
     ///
     /// DELIBERATELY UNBOUNDED: this loop never gives up on its own —
-    /// cancellation is the caller's responsibility (attended bins rely on
-    /// operator interrupt; the M1b execution client must drive this under
-    /// its own CancellationToken/timeout — noted here, not built here).
+    /// cancellation is the caller's responsibility. Attended bins rely on
+    /// operator interrupt; the execution client aborts the polling task at
+    /// teardown, retains its ledger entry and restarts the poll at the next
+    /// `connect` (spec Invariant 17).
     pub async fn poll_to_outcome(
         &self,
         signature: &str,
         last_valid_block_height: u64,
-    ) -> anyhow::Result<TxOutcome> {
+    ) -> TxOutcome {
+        let mut slot_a = None;
         loop {
-            match self.poll_once(signature, last_valid_block_height).await {
-                Ok(Some(outcome)) => return Ok(outcome),
+            match self
+                .poll_once(signature, last_valid_block_height, &mut slot_a)
+                .await
+            {
+                Ok(Some(outcome)) => return outcome,
                 Ok(None) => {}
                 Err(e) => log::warn!(
                     "deriverse confirm poll transient failure for {signature} ({e}); \
@@ -227,18 +309,26 @@ impl<R: SolanaRpc> TxSender<R> {
 
     /// One poll iteration: `Ok(Some(_))` = proven outcome, `Ok(None)` = still
     /// in flight, `Err` = transient RPC failure (the outer loop retries).
+    /// `slot_a` is `None` until the height proof; the iteration that makes
+    /// it records slot_A there, and every later iteration reads it.
     async fn poll_once(
         &self,
         signature: &str,
         last_valid_block_height: u64,
+        slot_a: &mut Option<u64>,
     ) -> anyhow::Result<Option<TxOutcome>> {
         let mut status = self.rpc.get_signature_status(signature).await?;
         if status.is_none() {
-            // One atomic response: height (vs lvbh, like units) and the
-            // same node's bank slot (slot_A, anchoring the slot-to-slot
-            // acceptance gate below).
-            let (slot_a, block_height) = self.rpc.get_epoch_info().await?;
-            if block_height > last_valid_block_height {
+            if slot_a.is_none() {
+                // One atomic response: height (vs lvbh, like units) and the
+                // same node's bank slot (slot_A, anchoring the slot-to-slot
+                // acceptance gate below).
+                let (absolute_slot, block_height) = self.rpc.get_epoch_info().await?;
+                if block_height > last_valid_block_height {
+                    *slot_a = Some(absolute_slot);
+                }
+            }
+            if let Some(slot_a) = *slot_a {
                 // Re-check AFTER the height proof (see doc comment), and the
                 // proof of absence must be LEDGER-backed: the recent-status
                 // cache evicts ~150 blocks past lvbh and this loop
@@ -296,16 +386,63 @@ mod tests {
     use crate::rpc::SignatureStatus;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// Mock RPC: never-landing transaction; block height advances one per
-    /// get_epoch_info call (absolute slot rides 20M slots above height —
-    /// realistic skipped-slot gap).
-    struct NeverLandsRpc {
+    /// Mock RPC: one node. Its slot advances `slot_step` after each answer
+    /// that reports it (`getEpochInfo`'s `absoluteSlot`, the searched
+    /// read's `context.slot`), riding 20M slots above the block height
+    /// (realistic skipped-slot gap), which advances one per
+    /// `get_epoch_info` call. The cache read is always absent; the searched
+    /// read is absent until the node reaches `appears`'s slot, then serves
+    /// its status.
+    struct NodeRpc {
+        slot: AtomicU64,
+        slot_step: u64,
         height: AtomicU64,
-        epoch_calls: AtomicU64,
+        appears: Option<(u64, SignatureStatus)>,
+        /// Every `get_epoch_info` answer: `(absolute_slot, block_height)`.
+        epochs: Mutex<Vec<(u64, u64)>>,
+        /// The node slot of every searched answer.
+        searched: Mutex<Vec<u64>>,
+    }
+
+    impl NodeRpc {
+        fn new(height: u64, slot_step: u64) -> Self {
+            Self {
+                slot: AtomicU64::new(height + 20_000_000),
+                slot_step,
+                height: AtomicU64::new(height),
+                appears: None,
+                epochs: Mutex::new(Vec::new()),
+                searched: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn next_slot(&self) -> u64 {
+            self.slot.fetch_add(self.slot_step, Ordering::SeqCst)
+        }
+
+        /// slot_A: the `absoluteSlot` of the first `getEpochInfo` answer
+        /// past `lvbh`.
+        fn anchor(&self, lvbh: u64) -> u64 {
+            self.epochs
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(_, height)| *height > lvbh)
+                .expect("a height past lvbh")
+                .0
+        }
+
+        fn epoch_calls(&self) -> usize {
+            self.epochs.lock().unwrap().len()
+        }
+
+        fn searched_slots(&self) -> Vec<u64> {
+            self.searched.lock().unwrap().clone()
+        }
     }
 
     #[async_trait::async_trait]
-    impl SolanaRpc for NeverLandsRpc {
+    impl SolanaRpc for NodeRpc {
         async fn get_account_info(
             &self,
             _p: &str,
@@ -327,9 +464,9 @@ mod tests {
             unimplemented!("not used: the proving sequence reads getEpochInfo")
         }
         async fn get_epoch_info(&self) -> anyhow::Result<(u64, u64)> {
-            self.epoch_calls.fetch_add(1, Ordering::SeqCst);
-            let height = self.height.fetch_add(1, Ordering::SeqCst);
-            Ok((height + 20_000_000, height))
+            let answer = (self.next_slot(), self.height.fetch_add(1, Ordering::SeqCst));
+            self.epochs.lock().unwrap().push(answer);
+            Ok(answer)
         }
         async fn get_slot(&self) -> anyhow::Result<u64> {
             unimplemented!("not used")
@@ -338,58 +475,173 @@ mod tests {
             unimplemented!("not used")
         }
         async fn get_signature_status(&self, _s: &str) -> anyhow::Result<Option<SignatureStatus>> {
-            Ok(None) // never lands
+            Ok(None)
         }
         async fn get_signature_status_searched(
             &self,
             _s: &str,
         ) -> anyhow::Result<(u64, Option<SignatureStatus>)> {
-            Ok((u64::MAX, None)) // ledger search agrees: never landed
+            let slot = self.next_slot();
+            self.searched.lock().unwrap().push(slot);
+            let status = self
+                .appears
+                .as_ref()
+                .filter(|(at, _)| slot >= *at)
+                .map(|(_, status)| status.clone());
+            Ok((slot, status))
         }
         async fn send_transaction(&self, _t: &str) -> Result<String, SendError> {
             unimplemented!("not used")
         }
         async fn get_transaction(&self, _s: &str) -> anyhow::Result<Option<(u64, Vec<String>)>> {
-            Ok(None)
+            Ok(self
+                .appears
+                .as_ref()
+                .map(|(_, status)| (status.slot, vec!["Program log: landed".to_string()])))
         }
     }
 
-    /// M1a acceptance 7: Pending → Expired EXACTLY when block height passes
-    /// last_valid_block_height, and never before. Heights returned:
-    /// 100, 101, ..., lvbh (=105, still pending), 106 → Expired.
-    #[tokio::test]
+    /// M1c substrate seam: both generic transports accept `dyn SolanaRpc`
+    /// (the execution client's `Transport` holds `Arc<dyn SolanaRpc>`,
+    /// spec C2) — this must COMPILE, not just run.
+    #[tokio::test(start_paused = true)]
+    async fn tx_sender_and_blockhash_cache_accept_dyn_rpc() {
+        let rpc: Arc<dyn SolanaRpc> = Arc::new(NodeRpc::new(100, 2));
+        let _cache = BlockhashCache::<dyn SolanaRpc>::new(Arc::clone(&rpc), 30);
+        let sender = TxSender {
+            rpc: Arc::clone(&rpc),
+            poll_interval_ms: 1,
+        };
+        let outcome = sender.poll_to_outcome("sig111", 105).await;
+        assert_eq!(outcome, TxOutcome::Expired);
+    }
+
+    /// M1a acceptance 7: Pending → Expired only after block height passes
+    /// last_valid_block_height. Heights returned: 100, 101, ..., lvbh
+    /// (=105, still pending), 106 → slot_A, then Expired at the rooting
+    /// margin.
+    #[tokio::test(start_paused = true)]
     async fn expiry_fires_exactly_when_height_passes_lvbh_never_before() {
-        let rpc = Arc::new(NeverLandsRpc {
-            height: AtomicU64::new(100),
-            epoch_calls: AtomicU64::new(0),
-        });
+        let rpc = Arc::new(NodeRpc::new(100, 2));
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
             poll_interval_ms: 1,
         };
         let lvbh = 105u64;
-        let outcome = sender.poll_to_outcome("sig111", lvbh).await.unwrap();
+        let outcome = sender.poll_to_outcome("sig111", lvbh).await;
         assert_eq!(outcome, TxOutcome::Expired);
-        // Heights seen: 100..=106 — seven polls. The poll that saw height
-        // == lvbh (105) did NOT expire; only 106 (> lvbh) did.
-        assert_eq!(rpc.epoch_calls.load(Ordering::SeqCst), 7);
+        // Heights seen: 100..=106 — seven height reads. The one at
+        // height == lvbh (105) proved nothing; 106 (> lvbh) recorded
+        // slot_A, and no height was read after it.
+        assert_eq!(rpc.epoch_calls(), 7);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn height_equal_to_lvbh_is_still_pending() {
         // One-shot: mock pinned AT lvbh forever would loop; assert the
         // predicate directly at the boundary by giving exactly two heights.
-        let rpc = Arc::new(NeverLandsRpc {
-            height: AtomicU64::new(105),
-            epoch_calls: AtomicU64::new(0),
-        });
+        let rpc = Arc::new(NodeRpc::new(105, 2));
         let sender = TxSender {
             rpc,
             poll_interval_ms: 1,
         };
-        // heights: 105 (== lvbh ⇒ pending), 106 (> lvbh ⇒ expired)
-        let outcome = sender.poll_to_outcome("sig111", 105).await.unwrap();
+        // heights: 105 (== lvbh ⇒ pending), 106 (> lvbh ⇒ slot_A; expired
+        // at the rooting margin)
+        let outcome = sender.poll_to_outcome("sig111", 105).await;
         assert_eq!(outcome, TxOutcome::Expired);
+    }
+
+    /// Virtual-time bound on the paused-clock polls below: thousands of
+    /// iterations at `poll_interval_ms` = 1.
+    const POLL_BOUND: Duration = Duration::from_secs(5);
+
+    /// `poll_to_outcome` over `rpc`; `Err` when it has no outcome within
+    /// `POLL_BOUND`.
+    async fn bounded_poll(
+        rpc: &Arc<NodeRpc>,
+        lvbh: u64,
+    ) -> Result<TxOutcome, tokio::time::error::Elapsed> {
+        let sender = TxSender {
+            rpc: Arc::clone(rpc),
+            poll_interval_ms: 1,
+        };
+        tokio::time::timeout(POLL_BOUND, sender.poll_to_outcome("sig111", lvbh)).await
+    }
+
+    /// A node moving 2 slots per call: the height proof records slot_A
+    /// once, and `Expired` comes at the first searched read whose node
+    /// slot reaches slot_A + ROOTING_MARGIN_SLOTS, never earlier.
+    #[tokio::test(start_paused = true)]
+    async fn expiry_proven_at_first_read_reaching_slot_a_plus_margin() {
+        let lvbh = 105u64;
+        let rpc = Arc::new(NodeRpc::new(lvbh - 1, 2));
+        let outcome = bounded_poll(&rpc, lvbh).await;
+        let anchor = rpc.anchor(lvbh);
+        let searched = rpc.searched_slots();
+        assert_eq!(
+            outcome,
+            Ok(TxOutcome::Expired),
+            "{} searched reads, the last at slot_A + {}",
+            searched.len(),
+            searched.last().map_or(0, |s| s - anchor)
+        );
+        assert_eq!(searched.last(), Some(&(anchor + ROOTING_MARGIN_SLOTS)));
+        assert!(searched[..searched.len() - 1]
+            .iter()
+            .all(|s| *s < anchor + ROOTING_MARGIN_SLOTS));
+        // Heights 104 and 105 pending, 106 records slot_A; no height read
+        // after it.
+        assert_eq!(rpc.epoch_calls(), 3);
+    }
+
+    /// A node moving 1 slot per call: its searched read at slot_A + 511 is
+    /// no proof; the next, at slot_A + 512, is.
+    #[tokio::test(start_paused = true)]
+    async fn node_at_slot_a_plus_511_is_not_expiry_proof() {
+        let lvbh = 105u64;
+        let rpc = Arc::new(NodeRpc::new(lvbh, 1));
+        let outcome = bounded_poll(&rpc, lvbh).await;
+        let anchor = rpc.anchor(lvbh);
+        let offsets: Vec<u64> = rpc.searched_slots().iter().map(|s| s - anchor).collect();
+        assert_eq!(
+            outcome,
+            Ok(TxOutcome::Expired),
+            "{} searched reads, the last at slot_A + {:?}",
+            offsets.len(),
+            offsets.last()
+        );
+        assert_eq!(
+            offsets[offsets.len() - 2..],
+            [ROOTING_MARGIN_SLOTS - 1, ROOTING_MARGIN_SLOTS]
+        );
+    }
+
+    /// A status the ledger shows only after slot_A (landed in a block ≤
+    /// lvbh, visible late), before slot_A + ROOTING_MARGIN_SLOTS: it
+    /// confirms, nothing expires.
+    #[tokio::test(start_paused = true)]
+    async fn status_appearing_before_the_margin_confirms_never_expires() {
+        let lvbh = 105u64;
+        let mut node = NodeRpc::new(lvbh + 1, 2);
+        // The first height read is past lvbh: slot_A is the starting slot.
+        let anchor = node.slot.load(Ordering::SeqCst);
+        node.appears = Some((
+            anchor + 300,
+            SignatureStatus {
+                slot: anchor - 5,
+                confirmation_status: "confirmed".to_string(),
+                err: None,
+            },
+        ));
+        let rpc = Arc::new(node);
+        let outcome = bounded_poll(&rpc, lvbh).await;
+        assert_eq!(rpc.anchor(lvbh), anchor);
+        assert!(
+            matches!(outcome, Ok(TxOutcome::Confirmed { slot, .. }) if slot == anchor - 5),
+            "{outcome:?}"
+        );
+        let last = *rpc.searched_slots().last().expect("a searched read");
+        assert!((anchor + 300..anchor + ROOTING_MARGIN_SLOTS).contains(&last));
     }
 
     /// Mock RPC reproducing both the expiry race AND cache eviction: the
@@ -467,7 +719,7 @@ mod tests {
             }),
             poll_interval_ms: 1,
         };
-        let outcome = sender.poll_to_outcome("sig111", 105).await.unwrap();
+        let outcome = sender.poll_to_outcome("sig111", 105).await;
         assert!(
             matches!(outcome, TxOutcome::Confirmed { slot: 99, .. }),
             "false Expired on the status/height race: {outcome:?}"
@@ -488,7 +740,7 @@ mod tests {
             rpc: Arc::clone(&rpc),
             poll_interval_ms: 1,
         };
-        let outcome = sender.poll_to_outcome("sig111", 105).await.unwrap();
+        let outcome = sender.poll_to_outcome("sig111", 105).await;
         assert!(
             matches!(outcome, TxOutcome::Confirmed { slot: 99, .. }),
             "cache None past lvbh must not read as expiry: {outcome:?}"
@@ -585,7 +837,7 @@ mod tests {
             poll_interval_ms: 1,
         };
         let lvbh = 340_000_000u64; // block-height units; slots run ~2e7 above
-        let outcome = sender.poll_to_outcome("sig111", lvbh).await.unwrap();
+        let outcome = sender.poll_to_outcome("sig111", lvbh).await;
         assert_eq!(outcome, TxOutcome::Expired);
         assert_eq!(
             rpc.searched_calls.load(Ordering::SeqCst),
@@ -677,7 +929,7 @@ mod tests {
             }),
             poll_interval_ms: 1,
         };
-        let outcome = sender.poll_to_outcome("sig111", 105).await.unwrap();
+        let outcome = sender.poll_to_outcome("sig111", 105).await;
         assert!(
             matches!(outcome, TxOutcome::Confirmed { slot: 55, .. }),
             "transient RPC errors must never abandon the in-flight tx: {outcome:?}"
@@ -699,7 +951,7 @@ mod tests {
             rpc: Arc::clone(&rpc),
             poll_interval_ms: 1,
         };
-        let outcome = sender.poll_to_outcome("sig111", 105).await.unwrap();
+        let outcome = sender.poll_to_outcome("sig111", 105).await;
         assert!(matches!(outcome, TxOutcome::Confirmed { slot: 55, .. }));
         assert!(
             rpc.tx_calls.load(Ordering::SeqCst) > 10,
@@ -776,7 +1028,7 @@ mod tests {
             }),
             poll_interval_ms: 1,
         };
-        let outcome = sender.poll_to_outcome("sig111", 105).await.unwrap();
+        let outcome = sender.poll_to_outcome("sig111", 105).await;
         match outcome {
             TxOutcome::Confirmed { slot, logs, err } => {
                 assert_eq!(slot, 42);
@@ -794,21 +1046,23 @@ mod tests {
             rpc: Arc::new(LandsRpc { err: None }),
             poll_interval_ms: 1,
         };
-        let outcome = sender.poll_to_outcome("sig111", 105).await.unwrap();
+        let outcome = sender.poll_to_outcome("sig111", 105).await;
         assert!(matches!(outcome, TxOutcome::Confirmed { err: None, .. }));
     }
 
     #[test]
     fn ledger_prunes_only_terminal() {
         let ledger: TxLedger<String> = TxLedger::new();
-        ledger.insert_before_send(
-            "local-1".to_string(),
-            TxRecord {
-                signature: "s".into(),
-                venue_order_id: None,
-                last_valid_block_height: 9,
-            },
-        );
+        ledger
+            .insert_before_send(
+                "local-1".to_string(),
+                TxRecord {
+                    signature: "s".into(),
+                    venue_order_id: None,
+                    last_valid_block_height: 9,
+                },
+            )
+            .expect("no identical in-flight transaction");
         assert_eq!(ledger.len(), 1);
         ledger.bind_order_id(&"local-1".to_string(), 424_242);
         assert_eq!(
@@ -819,5 +1073,57 @@ mod tests {
         let pruned = ledger.prune_terminal(&"local-1".to_string()).unwrap();
         assert_eq!(pruned.venue_order_id, Some(424_242));
         assert!(ledger.is_empty());
+    }
+
+    /// A terminal record refuses its signature until a block-height read
+    /// passes its lvbh: a later insert's blockhash (height = its lvbh −
+    /// MAX_PROCESSING_AGE) or `prune_passed`. A record not marked terminal
+    /// is never pruned by height.
+    #[test]
+    fn terminal_record_refuses_its_signature_until_a_height_read_passes_its_lvbh() {
+        let record = |signature: &str, lvbh: u64| TxRecord {
+            signature: signature.to_string(),
+            venue_order_id: None,
+            last_valid_block_height: lvbh,
+        };
+        let ledger: TxLedger<&str> = TxLedger::new();
+        ledger.insert_before_send("done", record("s", 100)).unwrap();
+        ledger
+            .insert_before_send("pending", record("p", 100))
+            .unwrap();
+        ledger.mark_terminal(&"done");
+        assert_eq!(
+            ledger.entries().iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            ["pending"]
+        );
+        assert_eq!(
+            ledger.insert_before_send("again", record("s", 100)),
+            Err("done")
+        );
+
+        // Blockhash at height 100 = lvbh: not passed.
+        ledger
+            .insert_before_send("a", record("a", 100 + MAX_PROCESSING_AGE))
+            .unwrap();
+        assert_eq!(
+            ledger.insert_before_send("again", record("s", 100)),
+            Err("done")
+        );
+        // Blockhash at height 101: passed.
+        ledger
+            .insert_before_send("b", record("b", 101 + MAX_PROCESSING_AGE))
+            .unwrap();
+        assert!(ledger.get(&"done").is_none());
+        assert!(ledger.get(&"pending").is_some());
+        ledger
+            .insert_before_send("again", record("s", 100))
+            .unwrap();
+
+        ledger.mark_terminal(&"again");
+        ledger.prune_passed(100);
+        assert!(ledger.get(&"again").is_some(), "height 100 = lvbh");
+        ledger.prune_passed(101);
+        assert!(ledger.get(&"again").is_none());
+        assert!(ledger.get(&"pending").is_some());
     }
 }

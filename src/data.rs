@@ -6,8 +6,10 @@
 //!    drops the notification, no emit. `ts_event` = wall-clock receive time
 //!    (NT QuoteTick carries no slot field); slot never enters the tick.
 //! 2. Staleness alarm: instrument lag vs the slotSubscribe heartbeat beyond
-//!    `staleness_threshold_slots` marks the feed degraded LOUDLY; the M1b
-//!    exec client's MARKET gate reads the same handle (BboCache pattern).
+//!    `staleness_threshold_slots` marks the feed degraded LOUDLY. The
+//!    execution client's MARKET bound (spec §1.4 `P_mkt`) does not read
+//!    this handle: it takes its own `get_account_info` of the instrument
+//!    account per submit.
 //! 3. WS is a latency hint, never truth: a periodic REST reconcile
 //!    (`get_account_info`, dataSlice (0, 2344)) runs every
 //!    `reconcile_interval_secs`; on divergence the REST read WINS (its
@@ -35,13 +37,12 @@ use nautilus_core::datetime::datetime_to_unix_nanos;
 use nautilus_core::time::{get_atomic_clock_realtime, AtomicTime};
 use nautilus_core::UnixNanos;
 use nautilus_model::data::{Data, QuoteTick};
-use nautilus_model::enums::CurrencyType;
 use nautilus_model::identifiers::{ClientId, InstrumentId, Symbol, Venue};
 use nautilus_model::instruments::{CurrencyPair, Instrument, InstrumentAny};
-use nautilus_model::types::{Currency, Price, Quantity};
+use nautilus_model::types::{Price, Quantity};
 
 use crate::common::consts::{DERIVERSE_VENUE, INSTR_SNAPSHOT_LEN, PRICE_PRECISION};
-use crate::common::symbol::{spot_symbol, ticker_for_mint};
+use crate::common::symbol::{spot_symbol, token_currency};
 use crate::config::DeriverseDataClientConfig;
 use crate::decode::instr::{decode_instr_account, InstrSnapshot};
 use crate::rpc::ws::DeriverseRpcSubscriptionClient;
@@ -64,7 +65,9 @@ struct FreshnessInner {
 }
 
 /// Clone-cheap shared freshness handle (spec §2.4 — the pacifica BboCache
-/// pattern: factory constructs ONE, data client writes, M1b exec reads).
+/// pattern): the data client is this handle's only writer and reader. The
+/// execution client's MARKET bound (spec §1.4 `P_mkt`) reads the
+/// instrument account directly on each submit, never this handle.
 #[derive(Clone, Default)]
 pub struct FeedFreshness {
     inner: Arc<FreshnessInner>,
@@ -127,16 +130,6 @@ impl FeedFreshness {
     #[must_use]
     pub fn staleness_threshold_slots(&self) -> u64 {
         self.inner.staleness_threshold_slots.load(Ordering::Relaxed)
-    }
-
-    /// Store the configured staleness threshold into this (shared) handle.
-    /// The factory calls this in `create()` — a `Default`-constructed shared
-    /// handle otherwise carries threshold 0 and the watchdog hair-triggers
-    /// DEGRADED (review F1).
-    pub fn set_staleness_threshold_slots(&self, staleness_threshold_slots: u64) {
-        self.inner
-            .staleness_threshold_slots
-            .store(staleness_threshold_slots, Ordering::Relaxed);
     }
 
     pub fn set_degraded(&self, id: InstrumentId, degraded: bool) {
@@ -238,36 +231,24 @@ pub fn snapshot_to_quote(
 
 // ── Instrument construction ────────────────────────────────────────────────
 
-fn get_currency(code: &str) -> Currency {
-    Currency::try_from_str(code).unwrap_or_else(|| {
-        let currency = Currency::new(code, 8, 0, code, CurrencyType::Crypto);
-        if let Err(e) = Currency::register(currency, false) {
-            log::error!("failed to register currency '{code}': {e}");
-        }
-        currency
-    })
-}
-
 /// One spot CurrencyPair per instrument (spec §1.8). Price precision from
 /// DF (9 dp); size precision from asset_token_decs_count (clamped to NT's
 /// fixed-point limit).
-fn instrument_from_meta(
+pub fn instrument_from_meta(
     meta: &InstrMeta,
     dir: &VenueDirectory,
     ts_init: UnixNanos,
 ) -> Option<(InstrumentId, InstrumentAny)> {
     let asset = dir.tokens.get(&meta.asset_token_id)?;
     let crncy = dir.tokens.get(&meta.crncy_token_id)?;
-    let asset_ticker = ticker_for_mint(&asset.mint.to_string());
-    let crncy_ticker = ticker_for_mint(&crncy.mint.to_string());
-    let symbol = spot_symbol(&asset_ticker, &crncy_ticker);
+    let symbol = spot_symbol(&asset.ticker, &crncy.ticker);
     let instrument_id = InstrumentId::from(format!("{symbol}.{}", *DERIVERSE_VENUE).as_str());
     let size_precision = meta.asset_decs.min(9) as u8;
     let pair = CurrencyPair::new_checked(
         instrument_id,
         Symbol::from(symbol.as_str()),
-        get_currency(&asset_ticker),
-        get_currency(&crncy_ticker),
+        token_currency(&asset.ticker, asset.decimals),
+        token_currency(&crncy.ticker, crncy.decimals),
         PRICE_PRECISION,
         size_precision,
         Price::new(1e-9, PRICE_PRECISION),
@@ -347,17 +328,14 @@ impl DeriverseDataClient {
         })
     }
 
-    /// Factory wiring: share an external FeedFreshness (call before
-    /// connect()). The same handle goes to the M1b exec factory.
+    /// Share an external FeedFreshness (call before connect(); `drv-probe
+    /// soak` reads its counters). The data client is this handle's only reader; the
+    /// execution client's MARKET bound (spec §1.4 `P_mkt`) reads the
+    /// instrument account directly per submit, never this handle.
     #[must_use]
     pub fn with_freshness(mut self, freshness: FeedFreshness) -> Self {
         self.freshness = freshness;
         self
-    }
-
-    #[must_use]
-    pub fn freshness(&self) -> FeedFreshness {
-        self.freshness.clone()
     }
 
     fn expected_version(&self) -> u32 {
@@ -765,6 +743,62 @@ mod tests {
         assert!(f.try_advance(id, 101));
         assert_eq!(f.drops_stale_count(), 2);
         assert_eq!(f.last_slot(&id), Some(101));
+    }
+
+    #[test]
+    fn instrument_currencies_follow_token_decimals() {
+        use crate::common::consts::{USDC_MINT, WSOL_MINT};
+        use crate::tx::accounts::{InstrMeta, VenueDirectory, VenueToken};
+        use std::collections::BTreeMap;
+
+        let mut tokens = BTreeMap::new();
+        tokens.insert(
+            0,
+            VenueToken {
+                id: 0,
+                mint: Pubkey::from_str(WSOL_MINT).expect("wsol mint"),
+                ticker: "WSOL".into(),
+                vault: Pubkey::new_from_array([2u8; 32]),
+                decimals: 9,
+                token2022: false,
+            },
+        );
+        tokens.insert(
+            1,
+            VenueToken {
+                id: 1,
+                mint: Pubkey::from_str(USDC_MINT).expect("usdc mint"),
+                ticker: "USDC".into(),
+                vault: Pubkey::new_from_array([4u8; 32]),
+                decimals: 6,
+                token2022: false,
+            },
+        );
+        let meta = InstrMeta {
+            instr_id: 0,
+            account: Pubkey::new_from_array([5u8; 32]),
+            asset_token_id: 0,
+            crncy_token_id: 1,
+            asset_decs: 9,
+            crncy_decs: 6,
+            maps_address: Pubkey::new_from_array([6u8; 32]),
+            lut_address: Pubkey::new_from_array([7u8; 32]),
+        };
+        let dir = VenueDirectory {
+            program_id: Pubkey::new_from_array([8u8; 32]),
+            version: 1,
+            drvs_authority: Pubkey::new_from_array([9u8; 32]),
+            root_account: Pubkey::new_from_array([10u8; 32]),
+            community_account: Pubkey::new_from_array([11u8; 32]),
+            tokens,
+            instruments: BTreeMap::new(),
+        };
+        let (_id, instrument) =
+            instrument_from_meta(&meta, &dir, UnixNanos::default()).expect("builds");
+        assert_eq!(
+            instrument.base_currency().expect("base currency").precision,
+            9
+        );
     }
 
     #[test]

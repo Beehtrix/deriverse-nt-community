@@ -10,7 +10,7 @@ use drv_models::state::token::TokenState;
 // `account_type` submodule, not directly in `types` (types.rs:77/:118).
 use drv_models::state::types::account_type::AccountType;
 
-const TOKEN_STATE_LEN: usize = 88; // kit TokenStateModel.LENGTH
+pub const TOKEN_STATE_LEN: usize = 88; // kit TokenStateModel.LENGTH
 const _: () = assert!(std::mem::size_of::<TokenState>() == TOKEN_STATE_LEN);
 
 /// Decode one token-registry account. Discriminator verified before any

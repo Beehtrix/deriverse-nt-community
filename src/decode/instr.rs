@@ -57,7 +57,7 @@ fn read_i64(bytes: &[u8], offset: usize) -> anyhow::Result<i64> {
     ))
 }
 
-fn read_u32(bytes: &[u8], offset: usize) -> anyhow::Result<u32> {
+pub(super) fn read_u32(bytes: &[u8], offset: usize) -> anyhow::Result<u32> {
     Ok(u32::from_le_bytes(
         bytes[offset..offset + 4].try_into().context("u32 read")?,
     ))

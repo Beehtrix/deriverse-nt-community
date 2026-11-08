@@ -12,6 +12,7 @@
 //! keypair PATH are ever printed (Invariant 10).
 
 use std::io::Write as _;
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -23,6 +24,7 @@ use nautilus_deriverse::config::DeriverseExecClientConfig;
 use nautilus_deriverse::rpc::{DeriverseRpcClient, SolanaRpc};
 use nautilus_deriverse::tx::accounts::{associated_token_address, resolve_directory, VenueContext};
 use nautilus_deriverse::tx::build::{DepositArgs, TxBuilder};
+use nautilus_deriverse::tx::keys::{load_signing_key, signer_pubkey};
 use nautilus_deriverse::tx::send::{BlockhashCache, SubmitOutcome, TxSender};
 
 fn arg(name: &str) -> Option<String> {
@@ -35,27 +37,6 @@ fn arg(name: &str) -> Option<String> {
 
 fn required(name: &str) -> anyhow::Result<String> {
     arg(name).ok_or_else(|| anyhow::anyhow!("missing required {name} <value>"))
-}
-
-/// Load a Solana-format keypair file (JSON array of 64 bytes) — never
-/// printing any of it.
-fn load_keypair(path: &str) -> anyhow::Result<SigningKey> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| anyhow::anyhow!("cannot read keypair file {path}: {e}"))?;
-    let bytes: Vec<u8> = serde_json::from_str(&raw)
-        .map_err(|_| anyhow::anyhow!("keypair file {path} is not a JSON byte array"))?;
-    anyhow::ensure!(bytes.len() == 64, "keypair file must hold 64 bytes");
-    let seed: [u8; 32] = bytes[..32].try_into().expect("seed slice");
-    let key = SigningKey::from_bytes(&seed);
-    anyhow::ensure!(
-        key.verifying_key().to_bytes()[..] == bytes[32..],
-        "keypair file pubkey half does not match its seed"
-    );
-    Ok(key)
-}
-
-fn pubkey_of(key: &SigningKey) -> Pubkey {
-    Pubkey::new_from_array(key.verifying_key().to_bytes())
 }
 
 async fn context(
@@ -113,11 +94,11 @@ async fn main() -> anyhow::Result<()> {
                     .open(&keypair_path)?;
                 f.write_all(json.as_bytes())?;
             }
-            println!("pubkey: {}", pubkey_of(&key));
+            println!("pubkey: {}", signer_pubkey(&key));
         }
         "check" => {
-            let key = load_keypair(&keypair_path)?;
-            let signer = pubkey_of(&key);
+            let key = load_signing_key(Path::new(&keypair_path))?;
+            let signer = signer_pubkey(&key);
             let rpc = DeriverseRpcClient::new(
                 cfg.effective_rpc_url(),
                 cfg.effective_program_id(),
@@ -155,8 +136,8 @@ async fn main() -> anyhow::Result<()> {
                 usdc_amount > 0.0 && usdc_amount <= 11.0,
                 "M1a budget cap: 0 < usdc <= 11"
             );
-            let key = load_keypair(&keypair_path)?;
-            let signer = pubkey_of(&key);
+            let key = load_signing_key(Path::new(&keypair_path))?;
+            let signer = signer_pubkey(&key);
             let rpc = Arc::new(DeriverseRpcClient::new(
                 cfg.effective_rpc_url(),
                 cfg.effective_program_id(),
@@ -231,7 +212,9 @@ async fn main() -> anyhow::Result<()> {
                 SubmitOutcome::Expired => {
                     anyhow::bail!("deposit tx EXPIRED — safe to retry once, then stop")
                 }
-                SubmitOutcome::Rejected { reason } => anyhow::bail!("deposit REJECTED: {reason}"),
+                SubmitOutcome::Rejected { reason, .. } => {
+                    anyhow::bail!("deposit REJECTED: {reason}")
+                }
             }
         }
         other => anyhow::bail!("unknown subcommand: {other} (keygen|check|init-deposit)"),

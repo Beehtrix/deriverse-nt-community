@@ -5,6 +5,7 @@ use std::str::FromStr;
 
 use solana_pubkey::Pubkey;
 
+use nautilus_deriverse::common::symbol::ticker_for_mint;
 use nautilus_deriverse::tx::accounts::{InstrMeta, VenueContext, VenueDirectory, VenueToken};
 use nautilus_deriverse::tx::build::{
     price_to_raw, qty_to_raw, DepositArgs, NewSpotOrderArgs, SpotOrderCancelArgs, TxBuilder,
@@ -32,6 +33,7 @@ fn fixture_ctx(g: &serde_json::Value) -> VenueContext {
             VenueToken {
                 id,
                 mint: pk(&t["mint"]),
+                ticker: ticker_for_mint(t["mint"].as_str().unwrap()),
                 vault: pk(&t["vault"]),
                 decimals: mask & 0xff,
                 token2022: mask & 0x8000_0000 != 0,

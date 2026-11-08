@@ -76,10 +76,16 @@ getrandom = "0.2"
 
 [dev-dependencies]
 hex = "0.4"
+# Paused-clock tests of the account-state interval (tests/exec_client.rs).
+tokio = { version = "1", features = ["test-util"] }
 
 [[bin]]
 name = "drv-capture"
 path = "bin/capture.rs"
+
+[[bin]]
+name = "drv-exec-live"
+path = "bin/exec_live.rs"
 
 [[bin]]
 name = "drv-probe"

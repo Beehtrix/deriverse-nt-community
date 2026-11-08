@@ -10,18 +10,25 @@ use base64::Engine;
 use drv_models::log::{
     log_type, PerpChangeLeverageReport, PerpFeesReport, PerpFillOrderReport, PerpFundingReport,
     PerpMassCancelReport, PerpNewOrderReport, PerpOrderCancelReport, PerpOrderRevokeReport,
-    PerpPlaceOrderReport, SpotFillOrderReport, SpotOrderCancelReport, SpotPlaceOrderReport,
+    PerpPlaceOrderReport, SpotFeesReport, SpotFillOrderReport, SpotNewOrderReport,
+    SpotOrderCancelReport, SpotPlaceOrderReport,
 };
 
 /// Prefix of a program-data log line.
 pub const PROGRAM_DATA_PREFIX: &str = "Program data: ";
+
+/// The line the Solana runtime appends once a transaction's log bytes hit
+/// the cap; every line after it is lost (spec §1.9).
+pub const LOG_TRUNCATED: &str = "Log truncated";
 
 /// Tag union over the §1.5 report structs.
 #[derive(Clone, Copy)]
 pub enum DeriverseLogEvent {
     SpotPlaceOrder(SpotPlaceOrderReport),         // tag 10
     SpotFillOrder(SpotFillOrderReport),           // tag 11
+    SpotNewOrder(SpotNewOrderReport),             // tag 12
     SpotOrderCancel(SpotOrderCancelReport),       // tag 13
+    SpotFees(SpotFeesReport),                     // tag 15
     PerpPlaceOrder(PerpPlaceOrderReport),         // tag 18
     PerpFillOrder(PerpFillOrderReport),           // tag 19
     PerpNewOrder(PerpNewOrderReport),             // tag 20
@@ -31,28 +38,6 @@ pub enum DeriverseLogEvent {
     PerpFunding(PerpFundingReport),               // tag 24
     PerpMassCancel(PerpMassCancelReport),         // tag 26
     PerpChangeLeverage(PerpChangeLeverageReport), // tag 28
-}
-
-impl DeriverseLogEvent {
-    /// Per-instrument monotone sequence number (gap ⇒ missed events ⇒
-    /// reconcile, spec §1.5). Reports that carry no seq_no return None.
-    #[must_use]
-    pub fn seq_no(&self) -> Option<i64> {
-        match self {
-            Self::SpotPlaceOrder(r) => Some(r.seq_no),
-            Self::SpotFillOrder(r) => Some(r.seq_no),
-            Self::SpotOrderCancel(r) => Some(r.seq_no),
-            Self::PerpPlaceOrder(r) => Some(r.seq_no),
-            Self::PerpFillOrder(r) => Some(r.seq_no),
-            Self::PerpNewOrder(r) => Some(r.seq_no),
-            Self::PerpOrderCancel(r) => Some(r.seq_no),
-            Self::PerpOrderRevoke(r) => Some(r.seq_no),
-            Self::PerpFees(r) => Some(r.seq_no),
-            Self::PerpFunding(r) => Some(r.seq_no),
-            Self::PerpMassCancel(r) => Some(r.seq_no),
-            Self::PerpChangeLeverage(r) => Some(r.seq_no),
-        }
-    }
 }
 
 fn cast<T: bytemuck::Pod>(payload: &[u8]) -> Option<T> {
@@ -78,7 +63,9 @@ pub fn decode_program_data_line(line: &str) -> Option<DeriverseLogEvent> {
     match tag {
         log_type::SPOT_PLACE_ORDER => cast(&payload).map(DeriverseLogEvent::SpotPlaceOrder),
         log_type::SPOT_FILL_ORDER => cast(&payload).map(DeriverseLogEvent::SpotFillOrder),
+        log_type::SPOT_NEW_ORDER => cast(&payload).map(DeriverseLogEvent::SpotNewOrder),
         log_type::SPOT_ORDER_CANCEL => cast(&payload).map(DeriverseLogEvent::SpotOrderCancel),
+        log_type::SPOT_FEES => cast(&payload).map(DeriverseLogEvent::SpotFees),
         log_type::PERP_PLACE_ORDER => cast(&payload).map(DeriverseLogEvent::PerpPlaceOrder),
         log_type::PERP_FILL_ORDER => cast(&payload).map(DeriverseLogEvent::PerpFillOrder),
         log_type::PERP_NEW_ORDER => cast(&payload).map(DeriverseLogEvent::PerpNewOrder),
@@ -90,6 +77,12 @@ pub fn decode_program_data_line(line: &str) -> Option<DeriverseLogEvent> {
         log_type::PERP_CHANGE_LEVERAGE => cast(&payload).map(DeriverseLogEvent::PerpChangeLeverage),
         _ => None,
     }
+}
+
+/// `true` iff a line equals [`LOG_TRUNCATED`] (spec §1.9).
+#[must_use]
+pub fn logs_truncated(logs: &[String]) -> bool {
+    logs.iter().any(|l| l == LOG_TRUNCATED)
 }
 
 #[cfg(test)]
@@ -144,6 +137,55 @@ mod tests {
             decode_program_data_line(&line_for(&c)),
             Some(DeriverseLogEvent::SpotOrderCancel(d)) if d.order_id == 43
         ));
+    }
+
+    #[test]
+    fn spot_new_order_and_fees_round_trip() {
+        let n = SpotNewOrderReport {
+            tag: log_type::SPOT_NEW_ORDER,
+            side: 1,
+            qty: 64_514_173,
+            crncy: 4_949_518,
+            seq_no: 80,
+            ..Default::default()
+        };
+        let Some(e) = decode_program_data_line(&line_for(&n)) else {
+            panic!("expected SpotNewOrder");
+        };
+        let DeriverseLogEvent::SpotNewOrder(d) = e else {
+            panic!("expected SpotNewOrder");
+        };
+        assert_eq!((d.side, d.qty, d.crncy), (1, 64_514_173, 4_949_518));
+
+        let f = SpotFeesReport {
+            tag: log_type::SPOT_FEES,
+            fees: 246,
+            ref_payment: 3,
+            seq_no: 81,
+            ..Default::default()
+        };
+        let Some(e) = decode_program_data_line(&line_for(&f)) else {
+            panic!("expected SpotFees");
+        };
+        let DeriverseLogEvent::SpotFees(d) = e else {
+            panic!("expected SpotFees");
+        };
+        assert_eq!((d.fees, d.ref_payment), (246, 3));
+    }
+
+    #[test]
+    fn truncation_marker_detected() {
+        let lines = |ls: &[&str]| ls.iter().map(|l| (*l).to_string()).collect::<Vec<_>>();
+        assert!(logs_truncated(&lines(&[
+            "Program DRVSpZ2YUYYKgZP8XtLhAGtT1zYSCKzeHfb4DgRnrgqD invoke [1]",
+            "Log truncated",
+        ])));
+        assert!(!logs_truncated(&lines(&[
+            "Program DRVSpZ2YUYYKgZP8XtLhAGtT1zYSCKzeHfb4DgRnrgqD invoke [1]",
+            "Program log: Log truncated",
+            "Log truncated now",
+        ])));
+        assert!(!logs_truncated(&[]));
     }
 
     #[test]
