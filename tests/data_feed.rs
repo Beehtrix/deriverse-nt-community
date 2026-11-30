@@ -22,7 +22,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use nautilus_common::clients::DataClient;
 use nautilus_common::live::runner::replace_data_event_sender;
-use nautilus_common::messages::data::SubscribeQuotes;
+use nautilus_common::messages::data::{SubscribeQuotes, SubscriptionError};
 use nautilus_common::messages::DataEvent;
 use nautilus_core::{UnixNanos, UUID4};
 use nautilus_model::data::Data;
@@ -285,6 +285,30 @@ async fn quotes_flow_again_after_disconnect_then_connect() {
 
     assert_quote_arrives(&server, &mut rx, FIRST_SLOT + 100, BOOK_TWO).await;
     assert_eq!((server.accepted(), server.open()), (2, 1));
+}
+
+#[tokio::test]
+async fn a_list_subscription_serves_its_known_members_and_names_them_in_the_error() {
+    let server = PubsubServer::serving().await;
+    let (mut client, mut rx) = connected(&server).await;
+    // The unknown member comes first: it does not stop the one after it.
+    let unknown = InstrumentId::from("NOPE-USDC.DERIVERSE");
+    let error = client
+        .subscribe_quotes(SubscribeQuotes::new(
+            vec![unknown, spot()],
+            Some(ClientId::from("DERIVERSE")),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect_err("one member is outside the directory");
+    let partial = error
+        .downcast_ref::<SubscriptionError>()
+        .expect("the error lists the accepted members");
+    assert_eq!(partial.instrument_ids_accepted, [spot()]);
+    assert_quote_arrives(&server, &mut rx, FIRST_SLOT, BOOK_ONE).await;
 }
 
 #[tokio::test]

@@ -68,25 +68,21 @@ impl DataClientFactory for DeriverseDataClientFactory {
 /// (spec §2.4).
 #[derive(Clone, Debug)]
 pub struct DeriverseExecutionClientFactory {
-    trader_id: TraderId,
     account_id: AccountId,
 }
 
 impl DeriverseExecutionClientFactory {
     #[must_use]
-    pub fn new(trader_id: TraderId, account_id: AccountId) -> Self {
-        Self {
-            trader_id,
-            account_id,
-        }
+    pub fn new(account_id: AccountId) -> Self {
+        Self { account_id }
     }
 
     /// The client's core (spec §2.4): `OmsType::Netting`, `AccountType::Cash`,
     /// no base currency.
     #[must_use]
-    pub fn core(&self, name: &str, cache: CacheView) -> ExecutionClientCore {
+    pub fn core(&self, trader_id: TraderId, name: &str, cache: CacheView) -> ExecutionClientCore {
         ExecutionClientCore::new(
-            self.trader_id,
+            trader_id,
             ClientId::from(name),
             *DERIVERSE_VENUE,
             OmsType::Netting,
@@ -101,9 +97,11 @@ impl DeriverseExecutionClientFactory {
 impl ExecutionClientFactory for DeriverseExecutionClientFactory {
     fn create(
         &self,
+        trader_id: TraderId,
         name: &str,
         config: &dyn ClientConfig,
         cache: CacheView,
+        _clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn ExecutionClient>> {
         let cfg = config
             .as_any()
@@ -115,7 +113,7 @@ impl ExecutionClientFactory for DeriverseExecutionClientFactory {
             })?
             .clone();
         Ok(Box::new(DeriverseExecutionClient::new(
-            self.core(name, cache),
+            self.core(trader_id, name, cache),
             cfg,
         )?))
     }

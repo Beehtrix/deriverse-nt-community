@@ -89,7 +89,7 @@ async fn main() -> anyhow::Result<()> {
             // Resolve the instrument id for instr 0 from the emitted set.
             let mut instrument_id = None;
             while let Ok(ev) = rx.try_recv() {
-                if let DataEvent::Instrument(inst) = ev {
+                if let DataEvent::Data(Data::Instrument(inst)) = ev {
                     use nautilus_model::instruments::Instrument as _;
                     println!("instrument: {}", inst.id());
                     if instrument_id.is_none() {

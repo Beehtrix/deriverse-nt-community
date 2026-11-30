@@ -7,25 +7,14 @@
 # signature polling. Byte SoT: drv-models (pinned tag, https URL — never ssh).
 # Conformance gate: golden fixtures generated once from the @deriverse/kit
 # clone (kit 1.0.74 / contract v0.2.74), bytes checked in under tests/fixtures.
-# This manifest is workspace-independent by design: the crate is distributed
-# standalone as a generated mirror (github.com/cryptomaltese/nautilus-deriverse),
-# so every dependency carries an explicit source — no `{ workspace = true }`.
-#
-# The nautilus deps are GIT deps pinned to develop@c95a4671 (workspace version
-# 0.59.0), NOT crates.io: the published 0.59.0 was cut later from v1.229.0 and
-# is API-incompatible with this code (e.g. `CurrencyPair::new_checked` gained
-# an `Option<Params>` parameter — verified by compiling standalone against
-# crates.io 0.59.0, E0061). In the monorepo, the root workspace's
-# [patch."https://github.com/nautechsystems/nautilus_trader"] redirects these
-# to the vendor checkout under frameworks/ (that base plus the carried patches
-# the root README § Vendor checkout lists), so monorepo builds never touch the
-# network. Move to versioned crates.io deps when the
-# pin advances to a released version (v1.229.0+).
+# This manifest is workspace-independent: every dependency carries an explicit
+# source. The Nautilus crates are the published 0.68.0 line (`2.0.0rc9`), which
+# sets the toolchain floor (Rust 1.99.1).
 [package]
 name = "nautilus-deriverse"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.96.0"
+rust-version = "1.99.1"
 description = "Deriverse on-chain CLOB integration adapter for the Nautilus trading engine (bespoke)"
 license = "MIT"
 repository = "https://github.com/cryptomaltese/nautilus-deriverse"
@@ -35,13 +24,14 @@ name = "nautilus_deriverse"
 crate-type = ["rlib"]
 
 [dependencies]
-nautilus-common = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c95a4671df9ff45947be64f2caadc90538bcf4c4" }
-nautilus-core = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c95a4671df9ff45947be64f2caadc90538bcf4c4" }
-# Lights nautilus-common's `live` feature (get_data_event_sender/get_runtime)
-# — mirrors the pacifica adapter's exact dep set (plan-drift note, recorded).
-nautilus-live = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c95a4671df9ff45947be64f2caadc90538bcf4c4" }
-nautilus-model = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c95a4671df9ff45947be64f2caadc90538bcf4c4" }
-nautilus-network = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c95a4671df9ff45947be64f2caadc90538bcf4c4" }
+nautilus-common = "0.68.0"
+nautilus-core = "0.68.0"
+# The event emitter and `ExecutionClientCore`; lights nautilus-common's `live`
+# feature (get_data_event_sender/get_runtime). Without `node`: this crate
+# builds no kernel.
+nautilus-live = { version = "0.68.0", default-features = false }
+nautilus-model = "0.68.0"
+nautilus-network = "0.68.0"
 
 anyhow = "1"
 async-trait = "0.1"

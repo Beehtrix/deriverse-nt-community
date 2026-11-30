@@ -25,7 +25,7 @@ use async_trait::async_trait;
 use solana_pubkey::Pubkey;
 use tokio_util::sync::CancellationToken;
 
-use nautilus_common::clients::DataClient;
+use nautilus_common::clients::{execute_instrument_subscriptions, DataClient};
 use nautilus_common::live::runner::get_data_event_sender;
 use nautilus_common::live::runtime::get_runtime;
 use nautilus_common::messages::data::{
@@ -244,33 +244,23 @@ pub fn instrument_from_meta(
     let symbol = spot_symbol(&asset.ticker, &crncy.ticker);
     let instrument_id = InstrumentId::from(format!("{symbol}.{}", *DERIVERSE_VENUE).as_str());
     let size_precision = meta.asset_decs.min(9) as u8;
-    let pair = CurrencyPair::new_checked(
-        instrument_id,
-        Symbol::from(symbol.as_str()),
-        token_currency(&asset.ticker, asset.decimals),
-        token_currency(&crncy.ticker, crncy.decimals),
-        PRICE_PRECISION,
-        size_precision,
-        Price::new(1e-9, PRICE_PRECISION),
-        Quantity::new(10f64.powi(-i32::from(size_precision)), size_precision),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        ts_init,
-        ts_init,
-    )
-    .map_err(|e| log::error!("instrument build failed for {symbol}: {e}"))
-    .ok()?;
+    let pair = CurrencyPair::builder()
+        .instrument_id(instrument_id)
+        .raw_symbol(Symbol::from(symbol.as_str()))
+        .base_currency(token_currency(&asset.ticker, asset.decimals))
+        .quote_currency(token_currency(&crncy.ticker, crncy.decimals))
+        .price_precision(PRICE_PRECISION)
+        .size_precision(size_precision)
+        .price_increment(Price::new(1e-9, PRICE_PRECISION))
+        .size_increment(Quantity::new(
+            10f64.powi(-i32::from(size_precision)),
+            size_precision,
+        ))
+        .ts_event(ts_init)
+        .ts_init(ts_init)
+        .build()
+        .map_err(|e| log::error!("instrument build failed for {symbol}: {e}"))
+        .ok()?;
     Some((instrument_id, InstrumentAny::CurrencyPair(pair)))
 }
 
@@ -343,6 +333,32 @@ impl DeriverseDataClient {
         self.config.effective_program_version()
     }
 
+    /// One instrument's quote subscription: its drain, on its directory row.
+    fn subscribe_one(&self, id: InstrumentId) -> anyhow::Result<()> {
+        let meta = {
+            let dir = self.directory.read().expect("directory lock");
+            let dir = dir.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("subscribe_quotes before connect(): no venue directory")
+            })?;
+            // Find the instrument whose constructed id matches.
+            let ts = UnixNanos::default();
+            dir.instruments
+                .values()
+                .find(|m| {
+                    instrument_from_meta(m, dir, ts).is_some_and(|(built_id, _)| built_id == id)
+                })
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("unknown instrument: {id}"))?
+        };
+        self.subscriptions
+            .write()
+            .expect("subs lock")
+            .insert(id, meta.clone());
+        self.spawn_quote_drain(id, meta);
+        log::debug!("Subscribed quotes: {id}");
+        Ok(())
+    }
+
     fn bootstrap_instruments(&self, dir: &VenueDirectory) {
         let sender = get_data_event_sender();
         let ts_init = self.clock.get_time_ns();
@@ -353,7 +369,7 @@ impl DeriverseDataClient {
                 continue;
             };
             map.insert(id, instrument.clone());
-            if let Err(e) = sender.send(DataEvent::Instrument(instrument)) {
+            if let Err(e) = sender.send(DataEvent::Data(instrument.into())) {
                 log::warn!("deriverse: failed to emit instrument: {e}");
             }
             built += 1;
@@ -659,29 +675,7 @@ impl DataClient for DeriverseDataClient {
     }
 
     fn subscribe_quotes(&mut self, cmd: SubscribeQuotes) -> anyhow::Result<()> {
-        let id = cmd.instrument_id;
-        let meta = {
-            let dir = self.directory.read().expect("directory lock");
-            let dir = dir.as_ref().ok_or_else(|| {
-                anyhow::anyhow!("subscribe_quotes before connect(): no venue directory")
-            })?;
-            // Find the instrument whose constructed id matches.
-            let ts = UnixNanos::default();
-            dir.instruments
-                .values()
-                .find(|m| {
-                    instrument_from_meta(m, dir, ts).is_some_and(|(built_id, _)| built_id == id)
-                })
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("unknown instrument: {id}"))?
-        };
-        self.subscriptions
-            .write()
-            .expect("subs lock")
-            .insert(id, meta.clone());
-        self.spawn_quote_drain(id, meta);
-        log::debug!("Subscribed quotes: {id}");
-        Ok(())
+        execute_instrument_subscriptions(&cmd.instrument_ids, |id| self.subscribe_one(id))
     }
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
@@ -706,16 +700,12 @@ impl DataClient for DeriverseDataClient {
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
+        let id = request.single_instrument_id()?;
         let instrument = {
             let map = self.instruments.read().expect("instruments lock");
-            map.get(&request.instrument_id).cloned()
+            map.get(&id).cloned()
         }
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "instrument not found: {} (connect() bootstraps)",
-                request.instrument_id
-            )
-        })?;
+        .ok_or_else(|| anyhow::anyhow!("instrument not found: {id} (connect() bootstraps)"))?;
         let response = DataResponse::Instrument(Box::new(InstrumentResponse::new(
             request.request_id,
             request.client_id.unwrap_or(self.client_id),

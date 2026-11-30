@@ -159,14 +159,12 @@ Reading market data needs no wallet, no key and no venue account. Three steps.
 nautilus-deriverse = { git = "https://github.com/cryptomaltese/nautilus-deriverse" }
 ```
 
-The Nautilus crates are pinned to a specific `develop` git revision rather than
-a crates.io version, because the published `0.59.0` was cut later and is
-API-incompatible with this code. Your project must resolve `nautilus-common`,
-`nautilus-core`, `nautilus-live`, `nautilus-model` and `nautilus-network` to the
-**same revision** this crate pins — see `Cargo.toml`. If you already vendor
-Nautilus, a `[patch]` section pointing at your checkout is the usual way.
+The Nautilus crates are the published `0.68.0` line (`2.0.0rc9`) from
+crates.io. Your project must resolve `nautilus-common`, `nautilus-core`,
+`nautilus-live`, `nautilus-model` and `nautilus-network` to that same version:
+the Nautilus Rust crates change their API between `0.x` releases.
 
-Rust 1.96.0 or newer.
+Rust 1.99.1 or newer.
 
 #### 2. Register the data client
 
@@ -224,9 +222,10 @@ endpoint you set, and never to a default one. With `rpc_url` set and `ws_url`
 left out, reads and orders go to your provider with the key, and the feed runs
 on Deriverse's endpoint without it. `api_key_path` with neither URL set is an
 error, and so is a key file that holds a wallet keypair. A URL that does hold a
-credential is not protected: the HTTP client writes the whole URL into every
-transport error (a tool's error output, the adapter's log) and, at `trace`
-level, into its log line for each request. A value that is not a URL at all
+credential is not protected. The HTTP client names an endpoint by its origin
+alone (scheme, host, port) in a transport error and writes no URL at `trace`;
+the websocket library, at `trace`, logs each handshake request whole, the
+URL's path and query included. A value that is not a URL at all
 (`rpc_url` takes `http` or `https`, `ws_url` takes `ws` or `wss`, each with a
 host) is refused when the client is built, and the error does not repeat it.
 
@@ -463,7 +462,7 @@ cargo build
 cargo test
 ```
 
-Rust 1.96.0 minimum. The test suite is hermetic and needs no network or
+Rust 1.99.1 minimum. The test suite is hermetic and needs no network or
 credentials — the two live probes are `#[ignore]`d and run only on request:
 
 ```sh

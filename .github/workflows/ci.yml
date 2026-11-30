@@ -5,8 +5,8 @@
 # mirror the crate directory IS the repository root, so it runs there.
 #
 # Offline-safe: the live network probes are #[ignore]d, so `cargo test` needs
-# no credentials and no RPC access. (Dependency fetching — including the
-# git-pinned nautilus_trader rev — is ordinary cargo network use.)
+# no credentials and no RPC access. (Dependency fetching is ordinary cargo
+# network use.)
 name: CI
 
 on:
@@ -22,10 +22,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Rust 1.96.0
+      - name: Install Rust 1.99.1
         run: |
-          rustup toolchain install 1.96.0 --profile minimal
-          rustup default 1.96.0
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
       - name: Build
         run: cargo build --all-targets
       - name: Test

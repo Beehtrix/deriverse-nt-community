@@ -602,8 +602,11 @@ pub fn test_client(
     let (sender, rx) = tokio::sync::mpsc::unbounded_channel();
     replace_exec_event_sender(sender);
     let cache = Rc::new(RefCell::new(Cache::default()));
-    let core = DeriverseExecutionClientFactory::new(trader_id(), account_id())
-        .core("DERIVERSE", CacheView::new(cache.clone()));
+    let core = DeriverseExecutionClientFactory::new(account_id()).core(
+        trader_id(),
+        "DERIVERSE",
+        CacheView::new(cache.clone()),
+    );
     let mut client = DeriverseExecutionClient::new(core, DeriverseExecClientConfig::default())
         .expect("client")
         .with_rpc(rpc, signing_key());

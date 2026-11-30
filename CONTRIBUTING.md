@@ -29,6 +29,6 @@ cargo build
 cargo test
 ```
 
-MSRV 1.96.0. The suite is hermetic — live network probes are `#[ignore]`d.
+MSRV 1.99.1. The suite is hermetic — live network probes are `#[ignore]`d.
 Please keep it that way: no test may require network access, credentials, or
 funded accounts unless it is `#[ignore]`d with a reason string.

@@ -21,6 +21,7 @@ use solana_pubkey::Pubkey;
 
 use nautilus_common::cache::{Cache, CacheView};
 use nautilus_common::clients::ExecutionClient;
+use nautilus_common::clock::VirtualClock;
 use nautilus_common::factories::ExecutionClientFactory;
 use nautilus_common::live::runner::replace_exec_event_sender;
 use nautilus_common::messages::execution::{
@@ -580,13 +581,13 @@ fn assert_balance(b: &AccountBalance, total: f64, locked: f64, free: f64) {
 
 #[tokio::test]
 async fn factory_builds_cash_netting_core_without_base_currency() {
-    let factory = DeriverseExecutionClientFactory::new(trader_id(), account_id());
+    let factory = DeriverseExecutionClientFactory::new(account_id());
     assert_eq!(
         (factory.name(), factory.config_type()),
         ("DERIVERSE", "DeriverseExecClientConfig")
     );
     let cache = Rc::new(RefCell::new(Cache::default()));
-    let core = factory.core("DERIVERSE", CacheView::new(cache.clone()));
+    let core = factory.core(trader_id(), "DERIVERSE", CacheView::new(cache.clone()));
     assert_eq!(
         (core.oms_type, core.account_type, core.base_currency),
         (OmsType::Netting, AccountType::Cash, None)
@@ -603,9 +604,11 @@ async fn factory_builds_cash_netting_core_without_base_currency() {
 
     let mut client = factory
         .create(
+            trader_id(),
             "DERIVERSE",
             &DeriverseExecClientConfig::default(),
             CacheView::new(cache.clone()),
+            Rc::new(RefCell::new(VirtualClock::new())),
         )
         .expect("create does no I/O");
     assert_eq!(client.client_id(), exec_client_id());
@@ -619,7 +622,7 @@ async fn factory_builds_cash_netting_core_without_base_currency() {
     replace_exec_event_sender(sender);
     client.start().unwrap();
     client
-        .generate_account_state(Vec::new(), Vec::new(), true, UnixNanos::default())
+        .generate_account_state(Vec::new(), Vec::new(), true, UnixNanos::default(), None)
         .unwrap();
     let states = account_states(&drain(&mut rx));
     assert_eq!(states.len(), 1);
@@ -634,9 +637,11 @@ async fn factory_builds_cash_netting_core_without_base_currency() {
 
     assert!(factory
         .create(
+            trader_id(),
             "DERIVERSE",
             &DeriverseDataClientConfig::default(),
-            CacheView::new(cache)
+            CacheView::new(cache),
+            Rc::new(RefCell::new(VirtualClock::new())),
         )
         .is_err());
 }
@@ -814,7 +819,8 @@ async fn connect_rpc_failure_is_err() {
     assert!(!client.is_connected());
 
     // No keypair path and no injected signer.
-    let core = DeriverseExecutionClientFactory::new(trader_id(), account_id()).core(
+    let core = DeriverseExecutionClientFactory::new(account_id()).core(
+        trader_id(),
         "DERIVERSE",
         CacheView::new(Rc::new(RefCell::new(Cache::default()))),
     );
@@ -1171,33 +1177,23 @@ fn stop_market(id: &str, instrument_id: InstrumentId) -> OrderAny {
 }
 
 fn perp_instrument(id: InstrumentId) -> InstrumentAny {
-    InstrumentAny::CryptoPerpetual(CryptoPerpetual::new(
-        id,
-        Symbol::from("SOL-PERP"),
-        Currency::SOL(),
-        Currency::USDC(),
-        Currency::USDC(),
-        false,
-        9,
-        9,
-        Price::from("0.000000001"),
-        Quantity::from("0.000000001"),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        UnixNanos::default(),
-        UnixNanos::default(),
-    ))
+    InstrumentAny::CryptoPerpetual(
+        CryptoPerpetual::builder()
+            .instrument_id(id)
+            .raw_symbol(Symbol::from("SOL-PERP"))
+            .base_currency(Currency::SOL())
+            .quote_currency(Currency::USDC())
+            .settlement_currency(Currency::USDC())
+            .is_inverse(false)
+            .price_precision(9)
+            .size_precision(9)
+            .price_increment(Price::from("0.000000001"))
+            .size_increment(Quantity::from("0.000000001"))
+            .ts_event(UnixNanos::default())
+            .ts_init(UnixNanos::default())
+            .build()
+            .expect("perp instrument"),
+    )
 }
 
 /// Cache `order`, then submit it.
@@ -2656,7 +2652,7 @@ fn cancel(
     )
 }
 
-fn cancel_all(instrument_id: InstrumentId, side: OrderSide) -> CancelAllOrders {
+fn cancel_all(instrument_id: InstrumentId, side: Option<OrderSide>) -> CancelAllOrders {
     CancelAllOrders::new(
         trader_id(),
         Some(exec_client_id()),
@@ -2807,6 +2803,73 @@ async fn cancel_and_batch_cancel_reject_per_order_no_rpc() {
     assert_eq!(rpc.total_calls(), calls, "no RPC");
 }
 
+/// The command each cancel or modify rejection answers.
+fn causes(events: &[OrderEventAny]) -> Vec<Option<UUID4>> {
+    events
+        .iter()
+        .map(|e| match e {
+            OrderEventAny::CancelRejected(r) => r.causation_id,
+            OrderEventAny::ModifyRejected(r) => r.causation_id,
+            other => panic!("expected a cancel or modify rejection, got {other:?}"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_rejection_names_the_command_it_refuses() {
+    let spot = spot_id().await;
+    let (client, mut rx, cache) = connected(Arc::new(ScriptedRpc::mainnet())).await;
+    cache_open(&cache, &ioc_buy("O-N1", spot, qty()), 731);
+    let modify = |cid: &str| {
+        ModifyOrder::new(
+            trader_id(),
+            Some(exec_client_id()),
+            strategy_id(),
+            spot,
+            ClientOrderId::from(cid),
+            None,
+            Some(Quantity::from("0.200000000")),
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        )
+    };
+    let single = cancel(spot, "O-N1", vid(731));
+    // A batch member is refused under its own command, not the batch's.
+    let member = cancel(spot, "O-N2", None);
+    let batch = BatchCancelOrders::new(
+        trader_id(),
+        Some(exec_client_id()),
+        strategy_id(),
+        spot,
+        vec![member.clone()],
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+    let all = cancel_all(spot, None);
+    let (cached, gone) = (modify("O-N1"), modify("O-GONE"));
+    let expected = [
+        single.command_id,
+        member.command_id,
+        all.command_id,
+        cached.command_id,
+        gone.command_id,
+    ]
+    .map(Some);
+
+    client.cancel_order(single).unwrap();
+    client.batch_cancel_orders(batch).unwrap();
+    client.cancel_all_orders(all).unwrap();
+    client.modify_order(cached).unwrap();
+    client.modify_order(gone).unwrap();
+    assert_eq!(causes(&drained_orders(&mut rx)), expected);
+}
+
 #[tokio::test]
 async fn cancel_all_rejects_each_open_order_no_rpc() {
     let spot = spot_id().await;
@@ -2836,16 +2899,14 @@ async fn cancel_all_rejects_each_open_order_no_rpc() {
     let calls = rpc.total_calls();
 
     client
-        .cancel_all_orders(cancel_all(spot, OrderSide::Buy))
+        .cancel_all_orders(cancel_all(spot, Some(OrderSide::Buy)))
         .unwrap();
     assert_eq!(
         rejections(&drained_orders(&mut rx), spot),
         [nothing_rests("CancelRejected", "O-BUY", vid(721))]
     );
 
-    client
-        .cancel_all_orders(cancel_all(spot, OrderSide::NoOrderSide))
-        .unwrap();
+    client.cancel_all_orders(cancel_all(spot, None)).unwrap();
     let mut both = rejections(&drained_orders(&mut rx), spot);
     both.sort_by_key(|r| r.1.to_string());
     assert_eq!(
@@ -2858,7 +2919,7 @@ async fn cancel_all_rejects_each_open_order_no_rpc() {
 
     // None open on that instrument and side: no event.
     client
-        .cancel_all_orders(cancel_all(perp_id(), OrderSide::Sell))
+        .cancel_all_orders(cancel_all(perp_id(), Some(OrderSide::Sell)))
         .unwrap();
     assert!(drained_orders(&mut rx).is_empty());
     assert_eq!(rpc.total_calls(), calls, "no RPC");

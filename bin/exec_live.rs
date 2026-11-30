@@ -895,8 +895,11 @@ impl Live {
         let cache = Rc::new(RefCell::new(Cache::default()));
         cache.borrow_mut().add_instrument(instrument.clone())?;
         let trader = TraderId::from("TRADER-001");
-        let core = DeriverseExecutionClientFactory::new(trader, AccountId::from("DERIVERSE-001"))
-            .core(CLIENT_ID, CacheView::new(cache.clone()));
+        let core = DeriverseExecutionClientFactory::new(AccountId::from("DERIVERSE-001")).core(
+            trader,
+            CLIENT_ID,
+            CacheView::new(cache.clone()),
+        );
         let mut client = DeriverseExecutionClient::new(core, cfg.clone())?;
         client.start()?;
         client.connect().await?;

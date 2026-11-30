@@ -766,10 +766,8 @@ mod tests {
         assert!(nowhere.endpoints().is_err());
     }
 
-    /// A key given where the URL goes parses as a host name, and the HTTP
-    /// client's error for a URL it cannot use holds the URL
-    /// (`builder error for url (apikey:SECRET123)`). Such a value builds no
-    /// transport, and the error names its field alone.
+    /// A key given where the URL goes parses as a host name. Such a value
+    /// builds no transport, and the error names its field alone.
     #[test]
     fn a_value_that_is_not_an_absolute_url_is_refused_and_never_shown() {
         for value in [

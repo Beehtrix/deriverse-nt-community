@@ -103,7 +103,11 @@ impl DeriverseRpcClient {
         let mut headers = HashMap::new();
         headers.insert("Content-Type".to_string(), "application/json".to_string());
         let kept = vec![RETRY_AFTER_HEADER.to_string()];
-        let client = HttpClient::new(headers, kept, vec![], None, Some(timeout_secs), None)
+        let client = HttpClient::builder()
+            .headers(headers)
+            .header_keys(kept)
+            .timeout_secs(timeout_secs)
+            .build()
             .map_err(|e| anyhow::anyhow!("failed to create HTTP client: {e}"))?;
         Ok(Self {
             rpc_url,

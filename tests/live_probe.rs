@@ -1,5 +1,5 @@
 //! Live PUBLIC-read probes — `#[ignore]`d so the suite stays hermetic.
-//! Run manually: `cargo +1.96.0 test -p nautilus-deriverse --test live_probe -- --ignored --nocapture`
+//! Run manually: `cargo test --test live_probe -- --ignored --nocapture`
 //!
 //! TLS gate (spec §2.1): prove the WORKSPACE's own rustls stack
 //! (tokio-tungstenite 0.28, rustls-tls-webpki-roots) handshakes against

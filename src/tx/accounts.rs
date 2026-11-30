@@ -320,8 +320,10 @@ pub async fn resolve_instrument_lut<R: SolanaRpc + ?Sized>(
         .await?
     {
         Some((_slot, bytes)) if bytes.len() > 56 => bytes[56..]
-            .chunks_exact(32)
-            .map(|c| Pubkey::new_from_array(c.try_into().expect("32")))
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .map(|c| Pubkey::new_from_array(*c))
             .collect(),
         _ => Vec::new(),
     };

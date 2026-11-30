@@ -112,7 +112,7 @@ use nautilus_common::messages::execution::{
     ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
 };
 use nautilus_core::time::{get_atomic_clock_realtime, AtomicTime};
-use nautilus_core::{UnixNanos, UUID4};
+use nautilus_core::{Params, UnixNanos, UUID4};
 use nautilus_live::{ExecutionClientCore, ExecutionEventEmitter};
 use nautilus_model::accounts::AccountAny;
 use nautilus_model::enums::{LiquiditySide, OmsType, OrderSide, OrderType, TimeInForce};
@@ -414,7 +414,6 @@ pub fn market_price_raw(
             -(-n).div_euclid(10_000) // ⌈n / d⌉ = −⌊−n / d⌋
         }
         OrderSide::Sell => (i128::from(bid) * (10_000 - bps)).div_euclid(10_000),
-        OrderSide::NoOrderSide => return None,
     };
     i64::try_from(bound).ok()
 }
@@ -590,7 +589,7 @@ impl AccountReader {
             return Ok(());
         }
         self.emitter
-            .emit_account_state(balances, Vec::new(), true, state.ts);
+            .emit_account_state(balances, Vec::new(), true, state.ts, None);
         gate.last_read_slot = state.slot;
         Ok(())
     }
@@ -741,7 +740,6 @@ impl Submitter {
         let side = match order.order_side() {
             OrderSide::Buy => 0,
             OrderSide::Sell => 1,
-            other => anyhow::bail!("order side {other}"),
         };
         let (hash, lvbh) = t.rpc.get_latest_blockhash().await?;
         let builder = TxBuilder {
@@ -1239,6 +1237,7 @@ impl DeriverseExecutionClient {
         instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
         venue_order_id: Option<VenueOrderId>,
+        command_id: UUID4,
     ) {
         self.emitter.emit_order_cancel_rejected_event(
             strategy_id,
@@ -1247,6 +1246,7 @@ impl DeriverseExecutionClient {
             venue_order_id,
             DERIVERSE_NOTHING_RESTS,
             self.clock.get_time_ns(),
+            Some(command_id),
         );
     }
 
@@ -1334,9 +1334,10 @@ impl ExecutionClient for DeriverseExecutionClient {
         margins: Vec<MarginBalance>,
         reported: bool,
         ts_event: UnixNanos,
+        info: Option<Params>,
     ) -> anyhow::Result<()> {
         self.emitter
-            .emit_account_state(balances, margins, reported, ts_event);
+            .emit_account_state(balances, margins, reported, ts_event, info);
         Ok(())
     }
 
@@ -1471,6 +1472,7 @@ impl ExecutionClient for DeriverseExecutionClient {
                 cmd.venue_order_id.or_else(|| order.venue_order_id()),
                 DERIVERSE_NOTHING_RESTS,
                 ts,
+                Some(cmd.command_id),
             ),
             None => self.emitter.emit_order_modify_rejected_event(
                 cmd.strategy_id,
@@ -1479,6 +1481,7 @@ impl ExecutionClient for DeriverseExecutionClient {
                 cmd.venue_order_id,
                 DERIVERSE_NOTHING_RESTS,
                 ts,
+                Some(cmd.command_id),
             ),
         }
         Ok(())
@@ -1491,6 +1494,7 @@ impl ExecutionClient for DeriverseExecutionClient {
             cmd.instrument_id,
             cmd.client_order_id,
             cmd.venue_order_id,
+            cmd.command_id,
         );
         Ok(())
     }
@@ -1506,14 +1510,14 @@ impl ExecutionClient for DeriverseExecutionClient {
                 Some(&cmd.instrument_id),
                 None,
                 None,
-                Some(cmd.order_side),
+                cmd.order_side,
             )
             .iter()
             .map(|o| (o.strategy_id(), o.client_order_id(), o.venue_order_id()))
             .collect();
         if open.is_empty() {
             log::info!(
-                "deriverse: cancel_all_orders {} {}: no open order",
+                "deriverse: cancel_all_orders {} {:?}: no open order",
                 cmd.instrument_id,
                 cmd.order_side
             );
@@ -1524,6 +1528,7 @@ impl ExecutionClient for DeriverseExecutionClient {
                 cmd.instrument_id,
                 client_order_id,
                 venue_order_id,
+                cmd.command_id,
             );
         }
         Ok(())
@@ -1538,6 +1543,7 @@ impl ExecutionClient for DeriverseExecutionClient {
                 c.instrument_id,
                 c.client_order_id,
                 c.venue_order_id,
+                c.command_id,
             );
         }
         Ok(())
