@@ -119,7 +119,7 @@ Because Deriverse has no gateway, this adapter speaks Solana directly:
 | Transport substrate (`rpc/`, `decode/`, `tx/`) | **Live-proven on Solana mainnet** — golden-gated signing, live soak, live order round-trip |
 | Market-data client (`data.rs`, `factories.rs`) | **Live-proven on Solana mainnet**, wired into Nautilus |
 | Order execution **through Nautilus**, spot | **Live-proven on Solana mainnet** — IOC-only. See [Execution](#execution) below |
-| Order execution, resting orders (GTC LIMIT, post-only, reduce-only, modify, cancel) | **Not implemented** — rejected locally, nothing sent |
+| Order execution, resting orders (GTC LIMIT, post-only, reduce-only, modify, cancel) | **Not implemented** — denied locally, nothing sent |
 | Dropping a quote subscription (`unsubscribe_quotes`) | **Not implemented** — a subscription stays fed, and is fed again after every reconnect, until the client is reset |
 | Perpetual futures | Fixture-proven, waiting on the venue's perp launch |
 | Python bindings | Not started |
@@ -131,8 +131,11 @@ GTC (Nautilus's default for MARKET), reaches Deriverse as an IOC — the
 resolves the fill (or non-fill) from that transaction's own logs. Everything
 else a strategy might try — a LIMIT order with any other time in force,
 post-only, reduce-only, a MARKET order with any other time in force, `quote_quantity`,
-or a perpetual instrument — is rejected locally, before a transaction is ever
-built, with a `DERIVERSE_*` reason string your strategy can match on. The
+or a perpetual instrument — is denied locally, before a transaction is ever
+built: one `OrderDenied`, with no `OrderSubmitted` before it. The reason
+opens with Nautilus's own denial code (`UNSUPPORTED_POST_ONLY`,
+`UNSUPPORTED_REDUCE_ONLY`, `UNSUPPORTED_TIME_IN_FORCE: GTC`, …), so
+`on_order_denied` handles it as it handles any other venue's. The
 [`execution` module's doc comment](src/execution.rs) is the exact mapping:
 every outcome, its Nautilus events, and what gets logged.
 
@@ -296,8 +299,8 @@ or a MARKET order with time in force IOC or GTC, submitted through
 leverage accounting on the Nautilus side, matching spot. A LIMIT order with
 any other time in force, post-only, reduce-only, and the resting-order
 lifecycle (modify, cancel, maker fills) are not implemented —
-a strategy that tries one gets a local `OrderRejected`,
-`OrderModifyRejected` or `OrderCancelRejected`, with nothing sent to the
+a strategy that tries one gets a local `OrderDenied`,
+`OrderModifyDenied` or `OrderCancelDenied`, with nothing sent to the
 venue. The same wallet is also used directly by the `drv-spot-order` binary
 and this crate's own transaction layer, with no Nautilus node involved.
 
@@ -381,13 +384,24 @@ from a node 512 slots or more past the slot at which that height was read,
 far enough that every block the transaction could have landed in is rooted,
 still finds no transaction. That is a few minutes at mainnet slot times.
 
-Your node's `LiveExecEngineConfig` has its own in-flight timeout,
-`inflight_check_threshold_ms × inflight_check_retries`, and that one can
-detach: when it runs out, the node rejects the order (`INFLIGHT_TIMEOUT`)
-while this client may still resolve it, and a late `OrderAccepted` or
-`OrderFilled` then reaches an order the node has already closed. Size that
-product above the proof time plus the longest RPC outage you are willing to
-ride out.
+Your node's `LiveExecutionEngineConfig` has its own in-flight check
+(`inflight_check_threshold_ms × inflight_check_retries`, about half a minute
+by default), far shorter than that proof. It needs no sizing: the client
+tells the node to keep an unacknowledged order until the venue has answered
+for it (`retain_unresolved_submissions`). When the check runs out, the node
+logs `Submission recovery exhausted` once and leaves the order in flight;
+the confirmation or the expiry proof then closes it. Two things follow. A
+node you stop while an order is still unresolved says so: `run()` returns
+`Submission recovery incomplete at shutdown`, naming the order. And an order
+left in flight by a process that died stays in flight after a restart, since
+the record of what was sent lives in the process: settle it by hand against
+the chain.
+
+The client reports no positions, and tells the node that too
+(`provides_bulk_position_coverage` is `false`): a spot holding is a balance
+on the venue, not a position, so the node's position check leaves the
+position your fills built alone instead of closing it against an empty
+report.
 
 ## Using Deriverse from a Nautilus strategy
 
@@ -428,17 +442,18 @@ sides.
 book deltas or snapshots, bars, and instrument discovery. Subscribing to those
 will not produce data. Order submission through Nautilus is covered in
 [Execution](#execution) above — spot, IOC-only; this example only implements
-`DataActor`, so it has no `submit_order` to call. `drv-exec-live`, in this
-crate's `bin/`, is a complete, working example of submitting an order through
-the `ExecutionClient` outside of a strategy.
+`DataActor`, so it has no `submit_order` to call. `examples/node.rs` is a
+complete strategy that submits one order inside a node; `drv-exec-live`, in
+this crate's `bin/`, submits one through the `ExecutionClient` outside of a
+strategy.
 
 The node handles `connect` / `disconnect` / `start` / `stop` / `reset` for you
 as part of its lifecycle; you do not call them yourself.
 
 ## Operator tools
 
-Five binaries ship with the crate. The first two are read-only and safe to run
-against mainnet at any time:
+Five binaries and one example ship with the crate. The first two are read-only
+and safe to run against mainnet at any time:
 
 | Binary | What it does |
 |---|---|
@@ -449,10 +464,12 @@ against mainnet at any time:
 | `drv-setup` | Wallet onboarding — `keygen`, `check`, `init-deposit` (**sends transactions**) |
 | `drv-spot-order` | Attended spot order place/cancel, bypassing Nautilus (**sends transactions**) |
 | `drv-exec-live` | Attended harness that submits a spot IOC order through the `ExecutionClient` itself — the worked reference for driving it outside a strategy (**sends transactions**) |
+| `drv-node` (example) | One `LiveNode` at its default config with both clients and a strategy that sends one order on the first quote — the worked reference for running the adapter in a node (**sends transactions**) |
 
 ```sh
 cargo run --bin drv-probe -- version
 cargo run --bin drv-probe -- account --instr 0
+cargo run --example drv-node -- post-only --keypair <path>
 ```
 
 ## Build and test

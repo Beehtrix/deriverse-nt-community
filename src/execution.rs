@@ -7,11 +7,11 @@
 //!
 //! # Outcomes (spec §1.9)
 //!
-//! Every submit emits `OrderSubmitted` first, then a spec §1.4 REJECTED row's
-//! `OrderRejected` or one row below. Every event of one outcome, and every
-//! spec §1.8 `AccountState`, carries one `ts_event`: the wall-clock time at
-//! which the response resolving it arrived (for a pre-send failure, the
-//! failure's time).
+//! A submit emits a spec §1.4 DENIED row's `OrderDenied` and nothing else, or
+//! `OrderSubmitted` and then one row below. Every event of one outcome, and
+//! every spec §1.8 `AccountState`, carries one `ts_event`: the wall-clock
+//! time at which the response resolving it arrived (for a pre-send failure,
+//! the failure's time).
 //!
 //! | Outcome | NT events | Ledger (Inv 11) | Spec |
 //! |---|---|---|---|
@@ -36,11 +36,12 @@
 //!
 //! # Submit (spec §1.4)
 //!
-//! After `OrderSubmitted`, the REJECTED rows are checked synchronously in
-//! this order: not connected; a cached perp instrument, an instrument
+//! The DENIED rows are checked synchronously, before `OrderSubmitted`, in
+//! this order: not connected; a cached perp instrument; an instrument
 //! outside the venue directory; `post_only`; `reduce_only`;
-//! `quote_quantity` or a pair other than (LIMIT, IOC), (MARKET, IOC | GTC);
-//! a wire quantity ≤ 0 (Invariant 13). An admitted order's task prices it
+//! `quote_quantity`; a pair other than (LIMIT, IOC), (MARKET, IOC | GTC);
+//! a wire quantity ≤ 0 (Invariant 13). Each reason is an
+//! `OrderDeniedReason`, rendered. An admitted order's task prices it
 //! (LIMIT: the order price; MARKET: `P_mkt` over a fresh book read), signs
 //! one `NewSpotOrder` (`ioc = 1`, `order_type = 0`, `edge_price = 0`),
 //! inserts its ledger entry, logs `deriverse tx: client_order_id=…
@@ -77,15 +78,18 @@
 //! | Method | Behaviour | Spec |
 //! |---|---|---|
 //! | `submit_order` | §1.4 mapping, §1.9 events | §1.4, §1.9 |
-//! | `submit_order_list` | `OrderRejected(DERIVERSE_UNSUPPORTED_ORDER_TYPE)` per order | §1.4 |
-//! | `modify_order` | `OrderModifyRejected(DERIVERSE_NOTHING_RESTS)` | §2.4 |
-//! | `cancel_order`, `batch_cancel_orders`, `cancel_all_orders` | one `OrderCancelRejected(DERIVERSE_NOTHING_RESTS)` per targeted order (`cancel_all_orders`: the open cached orders of its instrument and side) | §2.4 |
+//! | `submit_order_list` | `OrderDenied(UNSUPPORTED_ORDER_LIST: …)` per order, no `OrderSubmitted` | §1.4 |
+//! | `modify_order` | `OrderModifyDenied(DERIVERSE_NOTHING_RESTS)` | §2.4 |
+//! | `cancel_order`, `batch_cancel_orders`, `cancel_all_orders` | one `OrderCancelDenied(DERIVERSE_NOTHING_RESTS)` per targeted order (`cancel_all_orders`: the open cached orders of its instrument and side) | §2.4 |
 //! | `query_order` | no event; the order's §1.6 step-7 poll resolves it | §2.4, §4 |
 //! | `query_account` | a §1.8 read | §1.8 |
 //! | `generate_order_status_reports` | a §1.8 `SpotClientInfo` read of the command's instrument, else of every `SpotOrders` row inside the directory: a bid or ask count > 0 ⇒ `Err(DERIVERSE_RESTING_ORDERS)`, else `Ok(vec![])`; `generate_order_status_report` ⇒ `Ok(None)` | §2.4, Inv 16 |
 //! | `generate_fill_reports` | the session's emitted `OrderFilled`s as `FillReport`s, filtered per the command | §2.4 |
 //! | `generate_position_status_reports` | `Ok(vec![])` | §2.4 |
 //! | `generate_mass_status` | the three report sets above; an `Err` propagates | §2.4 |
+//!
+//! | `retain_unresolved_submissions` | `true`: a node closes no unacknowledged order of this client (spec Invariant 5) | §2.4 |
+//! | `provides_bulk_position_coverage` | `false`: an absent position report is no evidence of a flat position | §2.4 |
 //!
 //! Cancel, modify, `query_order` and `generate_fill_reports` make no RPC call
 //! and build no transaction (spec §2.4).
@@ -116,6 +120,7 @@ use nautilus_core::{Params, UnixNanos, UUID4};
 use nautilus_live::{ExecutionClientCore, ExecutionEventEmitter};
 use nautilus_model::accounts::AccountAny;
 use nautilus_model::enums::{LiquiditySide, OmsType, OrderSide, OrderType, TimeInForce};
+use nautilus_model::events::OrderDeniedReason;
 use nautilus_model::identifiers::{
     AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TradeId, Venue, VenueOrderId,
 };
@@ -423,24 +428,9 @@ pub fn market_price_raw(
 /// Seconds between periodic spec §1.8 account-state reads (spec §4).
 pub const ACCOUNT_STATE_INTERVAL_SECS: u64 = 30;
 
-// Reject reasons (spec §1.4, §1.9, §2.4). Each value is its name and meets
-// the chaser reject-reason contract (spec Invariant 6, §6).
+// Reasons of every event but `OrderDenied` (spec §1.9, §2.4). Each value is
+// its name and meets the chaser reject-reason contract (spec Invariant 6, §6).
 
-/// `post_only = true` (spec §1.4).
-pub const DERIVERSE_NO_POSTONLY: &str = "DERIVERSE_NO_POSTONLY";
-/// `reduce_only = true` (spec §1.4).
-pub const DERIVERSE_NO_REDUCEONLY: &str = "DERIVERSE_NO_REDUCEONLY";
-/// Any type/TIF pair but (LIMIT, IOC), (MARKET, IOC | GTC); `quote_quantity`;
-/// each order of a `submit_order_list` (spec §1.4).
-pub const DERIVERSE_UNSUPPORTED_ORDER_TYPE: &str = "DERIVERSE_UNSUPPORTED_ORDER_TYPE";
-/// A perp-typed instrument (spec §1.4; M1b).
-pub const DERIVERSE_PERP_UNAVAILABLE: &str = "DERIVERSE_PERP_UNAVAILABLE";
-/// An instrument outside the venue directory (spec §1.4).
-pub const DERIVERSE_UNKNOWN_INSTRUMENT: &str = "DERIVERSE_UNKNOWN_INSTRUMENT";
-/// Wire quantity ≤ 0 (spec §1.4, Invariant 13).
-pub const DERIVERSE_QTY_ZERO_RAW: &str = "DERIVERSE_QTY_ZERO_RAW";
-/// The client is not connected (spec §1.4).
-pub const DERIVERSE_NOT_CONNECTED: &str = "DERIVERSE_NOT_CONNECTED";
 /// MARKET without a two-sided book (spec §1.4 `P_mkt`, §1.9 pre-send row).
 pub const DERIVERSE_NO_QUOTE: &str = "DERIVERSE_NO_QUOTE";
 /// `DERIVERSE_SUBMIT_ERROR: <e>`: a pre-send read, blockhash or build error
@@ -1099,44 +1089,53 @@ impl DeriverseExecutionClient {
         }
     }
 
-    /// The spec §1.4 REJECTED rows, checked in this order; `Ok`: the
+    /// The spec §1.4 DENIED rows, checked in this order; `Ok`: the
     /// transport, the instrument (with its [`IocCtx`]) and the wire quantity
     /// of an admitted order.
     fn admit(
         &self,
         order: &OrderAny,
-    ) -> Result<(Arc<Transport>, InstrMeta, IocCtx, i64), &'static str> {
+    ) -> Result<(Arc<Transport>, InstrMeta, IocCtx, i64), OrderDeniedReason> {
         let Some(transport) = &self.transport else {
-            return Err(DERIVERSE_NOT_CONNECTED);
+            return Err(OrderDeniedReason::SubmitFailed {
+                detail: "not connected".to_owned(),
+            });
         };
         let id = order.instrument_id();
         if matches!(
             self.core.cache().instrument(&id),
             Some(InstrumentAny::CryptoPerpetual(_))
         ) {
-            return Err(DERIVERSE_PERP_UNAVAILABLE);
+            return Err(OrderDeniedReason::ValidationFailed {
+                detail: "perpetual instruments are not tradable".to_owned(),
+            });
         }
         let Some((meta, ioc)) = transport.instruments.get(&id) else {
-            return Err(DERIVERSE_UNKNOWN_INSTRUMENT);
+            return Err(OrderDeniedReason::InstrumentNotFound { instrument_id: id });
         };
         if order.is_post_only() {
-            return Err(DERIVERSE_NO_POSTONLY);
+            return Err(OrderDeniedReason::unsupported_post_only());
         }
         if order.is_reduce_only() {
-            return Err(DERIVERSE_NO_REDUCEONLY);
+            return Err(OrderDeniedReason::UnsupportedReduceOnly);
         }
-        let admitted = matches!(
-            (order.order_type(), order.time_in_force()),
+        if order.is_quote_quantity() {
+            return Err(OrderDeniedReason::unsupported_quote_quantity());
+        }
+        match (order.order_type(), order.time_in_force()) {
             (OrderType::Limit, TimeInForce::Ioc)
-                | (OrderType::Market, TimeInForce::Ioc | TimeInForce::Gtc)
-        );
-        if order.is_quote_quantity() || !admitted {
-            return Err(DERIVERSE_UNSUPPORTED_ORDER_TYPE);
+            | (OrderType::Market, TimeInForce::Ioc | TimeInForce::Gtc) => {}
+            (OrderType::Limit | OrderType::Market, tif) => {
+                return Err(OrderDeniedReason::UnsupportedTimeInForce(tif));
+            }
+            (order_type, _) => return Err(OrderDeniedReason::UnsupportedOrderType { order_type }),
         }
         // Spec Invariant 13.
         let wire_qty_raw = qty_to_raw(order.quantity().as_f64(), meta.asset_decs);
         if wire_qty_raw <= 0 {
-            return Err(DERIVERSE_QTY_ZERO_RAW);
+            return Err(OrderDeniedReason::ValidationFailed {
+                detail: "quantity rounds to zero at the asset token's decimals".to_owned(),
+            });
         }
         Ok((Arc::clone(transport), meta.clone(), *ioc, wire_qty_raw))
     }
@@ -1223,15 +1222,16 @@ impl DeriverseExecutionClient {
             if self.ledger.get(&cid).is_none() {
                 log::warn!(
                     "deriverse: re-poll: {cid} is in flight with no ledger entry: this \
-                     process sent nothing for it and emits no terminal; NT's in-flight \
-                     timeout closes it [redview:48e053a349a4, window M2]"
+                     process sent nothing for it and emits no terminal; a node keeps it \
+                     in flight (retain_unresolved_submissions) \
+                     [redview:48e053a349a4, window M2]"
                 );
             }
         }
     }
 
-    /// One `OrderCancelRejected(DERIVERSE_NOTHING_RESTS)` (spec §2.4).
-    fn reject_cancel(
+    /// One `OrderCancelDenied(DERIVERSE_NOTHING_RESTS)` (spec §2.4).
+    fn deny_cancel(
         &self,
         strategy_id: StrategyId,
         instrument_id: InstrumentId,
@@ -1239,7 +1239,7 @@ impl DeriverseExecutionClient {
         venue_order_id: Option<VenueOrderId>,
         command_id: UUID4,
     ) {
-        self.emitter.emit_order_cancel_rejected_event(
+        self.emitter.emit_order_cancel_denied_event(
             strategy_id,
             instrument_id,
             client_order_id,
@@ -1328,6 +1328,19 @@ impl ExecutionClient for DeriverseExecutionClient {
         self.core.cache().account_owned(&self.core.account_id)
     }
 
+    /// `true`: a sent order is unknown until its confirmation or its expiry
+    /// proof (spec Invariant 5), and `query_order` and
+    /// `generate_order_status_report` answer nothing a node could close it on.
+    fn retain_unresolved_submissions(&self) -> bool {
+        true
+    }
+
+    /// `false`: `generate_position_status_reports` is empty by construction
+    /// (spec §2.4), so an absent report says nothing about a spot holding.
+    fn provides_bulk_position_coverage(&self, _instrument_id: InstrumentId) -> bool {
+        false
+    }
+
     fn generate_account_state(
         &self,
         balances: Vec<AccountBalance>,
@@ -1394,8 +1407,8 @@ impl ExecutionClient for DeriverseExecutionClient {
         Ok(())
     }
 
-    /// `OrderSubmitted`, then a spec §1.4 REJECTED row or the order's send
-    /// task (spec §1.9).
+    /// A spec §1.4 DENIED row's `OrderDenied`, or `OrderSubmitted` and the
+    /// order's send task (spec §1.9).
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
         let Some(order) = self
             .core
@@ -1416,32 +1429,26 @@ impl ExecutionClient for DeriverseExecutionClient {
             );
             return Ok(());
         }
-        self.emitter.emit_order_submitted(&order);
         match self.admit(&order) {
             Ok((transport, meta, ioc, wire_qty_raw)) => {
+                self.emitter.emit_order_submitted(&order);
                 let submitter = self.submitter(transport);
                 self.tasks
                     .spawn(submitter.run(order, meta, ioc, wire_qty_raw));
             }
-            Err(reason) => {
-                self.emitter
-                    .emit_order_rejected(&order, reason, self.clock.get_time_ns(), false);
-            }
+            Err(reason) => self.emitter.emit_order_denied(&order, &reason.to_string()),
         }
         Ok(())
     }
 
-    /// `OrderSubmitted`, then `OrderRejected(DERIVERSE_UNSUPPORTED_ORDER_TYPE)`
-    /// per order (spec §1.4).
+    /// `OrderDenied(UNSUPPORTED_ORDER_LIST: …)` per order (spec §1.4).
     fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
+        let reason = OrderDeniedReason::UnsupportedOrderList {
+            detail: "one order per transaction".to_owned(),
+        }
+        .to_string();
         for order in self.core.get_orders_for_list(&cmd.order_list)? {
-            self.emitter.emit_order_submitted(&order);
-            self.emitter.emit_order_rejected(
-                &order,
-                DERIVERSE_UNSUPPORTED_ORDER_TYPE,
-                self.clock.get_time_ns(),
-                false,
-            );
+            self.emitter.emit_order_denied(&order, &reason);
         }
         Ok(())
     }
@@ -1457,39 +1464,30 @@ impl ExecutionClient for DeriverseExecutionClient {
         Ok(())
     }
 
-    /// `OrderModifyRejected(DERIVERSE_NOTHING_RESTS)`, from the cached order
-    /// or else from the command's fields; no RPC (spec §2.4).
+    /// `OrderModifyDenied(DERIVERSE_NOTHING_RESTS)`; the venue order id is the
+    /// command's, else the cached order's; no RPC (spec §2.4).
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
-        let ts = self.clock.get_time_ns();
-        let cached = self
-            .core
-            .cache()
-            .order(&cmd.client_order_id)
-            .map(|o| o.clone());
-        match cached {
-            Some(order) => self.emitter.emit_order_modify_rejected(
-                &order,
-                cmd.venue_order_id.or_else(|| order.venue_order_id()),
-                DERIVERSE_NOTHING_RESTS,
-                ts,
-                Some(cmd.command_id),
-            ),
-            None => self.emitter.emit_order_modify_rejected_event(
-                cmd.strategy_id,
-                cmd.instrument_id,
-                cmd.client_order_id,
-                cmd.venue_order_id,
-                DERIVERSE_NOTHING_RESTS,
-                ts,
-                Some(cmd.command_id),
-            ),
-        }
+        let venue_order_id = cmd.venue_order_id.or_else(|| {
+            self.core
+                .cache()
+                .order(&cmd.client_order_id)
+                .and_then(|o| o.venue_order_id())
+        });
+        self.emitter.emit_order_modify_denied_event(
+            cmd.strategy_id,
+            cmd.instrument_id,
+            cmd.client_order_id,
+            venue_order_id,
+            DERIVERSE_NOTHING_RESTS,
+            self.clock.get_time_ns(),
+            Some(cmd.command_id),
+        );
         Ok(())
     }
 
-    /// `OrderCancelRejected(DERIVERSE_NOTHING_RESTS)`; no RPC (spec §2.4).
+    /// `OrderCancelDenied(DERIVERSE_NOTHING_RESTS)`; no RPC (spec §2.4).
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
-        self.reject_cancel(
+        self.deny_cancel(
             cmd.strategy_id,
             cmd.instrument_id,
             cmd.client_order_id,
@@ -1499,7 +1497,7 @@ impl ExecutionClient for DeriverseExecutionClient {
         Ok(())
     }
 
-    /// One `OrderCancelRejected(DERIVERSE_NOTHING_RESTS)` per open cached
+    /// One `OrderCancelDenied(DERIVERSE_NOTHING_RESTS)` per open cached
     /// order of the command's instrument and side; no RPC (spec §2.4).
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
         let open: Vec<_> = self
@@ -1523,7 +1521,7 @@ impl ExecutionClient for DeriverseExecutionClient {
             );
         }
         for (strategy_id, client_order_id, venue_order_id) in open {
-            self.reject_cancel(
+            self.deny_cancel(
                 strategy_id,
                 cmd.instrument_id,
                 client_order_id,
@@ -1534,11 +1532,11 @@ impl ExecutionClient for DeriverseExecutionClient {
         Ok(())
     }
 
-    /// One `OrderCancelRejected(DERIVERSE_NOTHING_RESTS)` per cancel; no RPC
+    /// One `OrderCancelDenied(DERIVERSE_NOTHING_RESTS)` per cancel; no RPC
     /// (spec §2.4).
     fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
         for c in &cmd.cancels {
-            self.reject_cancel(
+            self.deny_cancel(
                 c.strategy_id,
                 c.instrument_id,
                 c.client_order_id,

@@ -58,10 +58,7 @@ use nautilus_deriverse::decode::logs::{LOG_TRUNCATED, PROGRAM_DATA_PREFIX};
 use nautilus_deriverse::decode::spot::spot_client_info;
 use nautilus_deriverse::execution::{
     DeriverseExecutionClient, ACCOUNT_STATE_INTERVAL_SECS, DERIVERSE_NOTHING_RESTS,
-    DERIVERSE_NOT_CONNECTED, DERIVERSE_NO_POSTONLY, DERIVERSE_NO_QUOTE, DERIVERSE_NO_REDUCEONLY,
-    DERIVERSE_PERP_UNAVAILABLE, DERIVERSE_PROGRAM_ERROR, DERIVERSE_QTY_ZERO_RAW,
-    DERIVERSE_RESTING_ORDERS, DERIVERSE_SUBMIT_ERROR, DERIVERSE_UNKNOWN_INSTRUMENT,
-    DERIVERSE_UNSUPPORTED_ORDER_TYPE,
+    DERIVERSE_NO_QUOTE, DERIVERSE_PROGRAM_ERROR, DERIVERSE_RESTING_ORDERS, DERIVERSE_SUBMIT_ERROR,
 };
 use nautilus_deriverse::factories::DeriverseExecutionClientFactory;
 use nautilus_deriverse::rpc::http::definitive_reject;
@@ -1246,6 +1243,15 @@ fn rejected_reason(events: &[OrderEventAny], cid: ClientOrderId) -> String {
     r.reason.to_string()
 }
 
+/// `events` is exactly `[Denied]` of `cid`, with no `Submitted`; the reason.
+fn denied_reason(events: &[OrderEventAny], cid: ClientOrderId) -> String {
+    let [OrderEventAny::Denied(d)] = events else {
+        panic!("expected one Denied and nothing else, got {events:?}");
+    };
+    assert_eq!(d.client_order_id, cid);
+    d.reason.to_string()
+}
+
 fn assert_nothing_sent(rpc: &ScriptedRpc) {
     assert_eq!(
         (
@@ -1275,81 +1281,74 @@ async fn the_sent_order(rpc: &ScriptedRpc) -> drv_models::instruction_data::NewS
 }
 
 #[tokio::test]
-async fn every_local_reject_row_is_submitted_then_rejected_nothing_sent() {
+async fn every_local_refusal_is_denied_never_submitted_nothing_sent() {
     let spot = spot_id().await;
     let perp = InstrumentId::from("SOL-PERP.DERIVERSE");
     let unknown = InstrumentId::from("BONK-USDC.DERIVERSE");
     let (buy, ioc) = (OrderSide::Buy, TimeInForce::Ioc);
+    let flag = |id: &str, side, flags| limit(id, spot, side, qty(), ioc, flags);
+    // The reason is an `OrderDeniedReason` code, then its detail.
     let rows = [
         (
             limit("O-GTC", spot, buy, qty(), TimeInForce::Gtc, NO_FLAGS),
-            DERIVERSE_UNSUPPORTED_ORDER_TYPE,
+            "UNSUPPORTED_TIME_IN_FORCE: GTC",
         ),
         (
             limit("O-FOK", spot, buy, qty(), TimeInForce::Fok, NO_FLAGS),
-            DERIVERSE_UNSUPPORTED_ORDER_TYPE,
+            "UNSUPPORTED_TIME_IN_FORCE: FOK",
         ),
         (
             limit("O-GTD", spot, buy, qty(), TimeInForce::Gtd, NO_FLAGS),
-            DERIVERSE_UNSUPPORTED_ORDER_TYPE,
+            "UNSUPPORTED_TIME_IN_FORCE: GTD",
         ),
         (
             market("O-MFOK", spot, buy, qty(), TimeInForce::Fok),
-            DERIVERSE_UNSUPPORTED_ORDER_TYPE,
+            "UNSUPPORTED_TIME_IN_FORCE: FOK",
         ),
         (
             stop_market("O-STOP", spot),
-            DERIVERSE_UNSUPPORTED_ORDER_TYPE,
+            "UNSUPPORTED_ORDER_TYPE: STOP_MARKET",
         ),
         (
-            limit(
+            flag(
                 "O-QUOTE",
-                spot,
                 buy,
-                qty(),
-                ioc,
                 Flags {
                     quote_quantity: true,
                     ..NO_FLAGS
                 },
             ),
-            DERIVERSE_UNSUPPORTED_ORDER_TYPE,
+            "UNSUPPORTED_QUOTE_QUANTITY",
         ),
         (
-            limit(
+            flag(
                 "O-POST",
-                spot,
                 buy,
-                qty(),
-                ioc,
                 Flags {
                     post_only: true,
                     ..NO_FLAGS
                 },
             ),
-            DERIVERSE_NO_POSTONLY,
+            "UNSUPPORTED_POST_ONLY",
         ),
         (
-            limit(
+            flag(
                 "O-REDUCE",
-                spot,
                 OrderSide::Sell,
-                qty(),
-                ioc,
                 Flags {
                     reduce_only: true,
                     ..NO_FLAGS
                 },
             ),
-            DERIVERSE_NO_REDUCEONLY,
+            "UNSUPPORTED_REDUCE_ONLY",
         ),
         (
             limit("O-PERP", perp, buy, qty(), ioc, NO_FLAGS),
-            DERIVERSE_PERP_UNAVAILABLE,
+            "VALIDATION_FAILED: perpetual instruments are not tradable",
         ),
         (
             limit("O-UNKNOWN", unknown, buy, qty(), ioc, NO_FLAGS),
-            DERIVERSE_UNKNOWN_INSTRUMENT,
+            "INSTRUMENT_NOT_FOUND: BONK-USDC.DERIVERSE",
         ),
     ];
 
@@ -1362,9 +1361,9 @@ async fn every_local_reject_row_is_submitted_then_rejected_nothing_sent() {
     let reads = rpc.account_calls().len();
     for (order, reason) in &rows {
         submit(&client, &cache, order);
-        let events = order_events(&mut rx, 2).await;
+        let events = order_events(&mut rx, 1).await;
         assert_eq!(
-            rejected_reason(&events, order.client_order_id()),
+            denied_reason(&events, order.client_order_id()),
             *reason,
             "{}",
             order.client_order_id()
@@ -1378,8 +1377,8 @@ async fn every_local_reject_row_is_submitted_then_rejected_nothing_sent() {
     let order = limit("O-OFFLINE", spot, buy, qty(), ioc, NO_FLAGS);
     submit(&offline, &cache, &order);
     assert_eq!(
-        rejected_reason(&order_events(&mut rx, 2).await, order.client_order_id()),
-        DERIVERSE_NOT_CONNECTED
+        denied_reason(&order_events(&mut rx, 1).await, order.client_order_id()),
+        "SUBMIT_FAILED: not connected"
     );
     assert_eq!((offline.in_flight(), offline.task_count()), (0, 0));
 
@@ -1388,7 +1387,7 @@ async fn every_local_reject_row_is_submitted_then_rejected_nothing_sent() {
 }
 
 #[tokio::test]
-async fn submit_order_list_rejects_each_order_nothing_sent() {
+async fn submit_order_list_denies_each_order_nothing_sent() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let (client, mut rx, cache) = connected(rpc.clone()).await;
@@ -1433,12 +1432,12 @@ async fn submit_order_list_rejects_each_order_nothing_sent() {
         ))
         .expect("submit_order_list is Ok");
 
-    let events = order_events(&mut rx, 4).await;
-    assert_eq!(events.len(), 4, "{events:?}");
-    for (pair, order) in events.chunks(2).zip(&orders) {
+    let events = order_events(&mut rx, 2).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    for (one, order) in events.chunks(1).zip(&orders) {
         assert_eq!(
-            rejected_reason(pair, order.client_order_id()),
-            DERIVERSE_UNSUPPORTED_ORDER_TYPE
+            denied_reason(one, order.client_order_id()),
+            "UNSUPPORTED_ORDER_LIST: one order per transaction"
         );
     }
     assert_nothing_sent(&rpc);
@@ -1447,7 +1446,7 @@ async fn submit_order_list_rejects_each_order_nothing_sent() {
 }
 
 #[tokio::test]
-async fn sub_precision_qty_rejected_before_any_rpc() {
+async fn sub_precision_qty_denied_before_any_rpc() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet_6dp());
     let (client, mut rx, cache) = connected(rpc.clone()).await;
@@ -1467,8 +1466,8 @@ async fn sub_precision_qty_rejected_before_any_rpc() {
     ] {
         submit(&client, &cache, &order);
         assert_eq!(
-            rejected_reason(&order_events(&mut rx, 2).await, order.client_order_id()),
-            DERIVERSE_QTY_ZERO_RAW
+            denied_reason(&order_events(&mut rx, 1).await, order.client_order_id()),
+            "VALIDATION_FAILED: quantity rounds to zero at the asset token's decimals"
         );
     }
     assert_nothing_sent(&rpc);
@@ -2593,11 +2592,11 @@ fn cache_open(cache: &Rc<RefCell<Cache>>, order: &OrderAny, venue_order_id: i64)
     .expect("accepted");
 }
 
-type Rejection = (&'static str, ClientOrderId, Option<VenueOrderId>, String);
+type Denial = (&'static str, ClientOrderId, Option<VenueOrderId>, String);
 
 /// `(kind, client_order_id, venue_order_id, reason)` per event; each is a
-/// cancel or modify rejection of `instrument_id` by `strategy_id()`.
-fn rejections(events: &[OrderEventAny], instrument_id: InstrumentId) -> Vec<Rejection> {
+/// cancel or modify denial of `instrument_id` by `strategy_id()`.
+fn denials(events: &[OrderEventAny], instrument_id: InstrumentId) -> Vec<Denial> {
     events
         .iter()
         .map(|e| {
@@ -2606,25 +2605,25 @@ fn rejections(events: &[OrderEventAny], instrument_id: InstrumentId) -> Vec<Reje
                 (strategy_id(), instrument_id)
             );
             match e {
-                OrderEventAny::CancelRejected(r) => (
-                    "CancelRejected",
+                OrderEventAny::CancelDenied(r) => (
+                    "CancelDenied",
                     r.client_order_id,
                     r.venue_order_id,
                     r.reason.to_string(),
                 ),
-                OrderEventAny::ModifyRejected(r) => (
-                    "ModifyRejected",
+                OrderEventAny::ModifyDenied(r) => (
+                    "ModifyDenied",
                     r.client_order_id,
                     r.venue_order_id,
                     r.reason.to_string(),
                 ),
-                other => panic!("expected a cancel or modify rejection, got {other:?}"),
+                other => panic!("expected a cancel or modify denial, got {other:?}"),
             }
         })
         .collect()
 }
 
-fn nothing_rests(kind: &'static str, cid: &str, venue_order_id: Option<VenueOrderId>) -> Rejection {
+fn nothing_rests(kind: &'static str, cid: &str, venue_order_id: Option<VenueOrderId>) -> Denial {
     (
         kind,
         ClientOrderId::from(cid),
@@ -2735,7 +2734,7 @@ fn perp_id() -> InstrumentId {
 }
 
 #[tokio::test]
-async fn modify_is_modify_rejected_no_rpc() {
+async fn modify_is_modify_denied_no_rpc() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let (client, mut rx, cache) = connected(rpc.clone()).await;
@@ -2762,17 +2761,17 @@ async fn modify_is_modify_rejected_no_rpc() {
     // Not cached: the raw-field event.
     client.modify_order(modify("O-GONE")).unwrap();
     assert_eq!(
-        rejections(&drained_orders(&mut rx), spot),
+        denials(&drained_orders(&mut rx), spot),
         [
-            nothing_rests("ModifyRejected", "O-MOD", vid(701)),
-            nothing_rests("ModifyRejected", "O-GONE", None),
+            nothing_rests("ModifyDenied", "O-MOD", vid(701)),
+            nothing_rests("ModifyDenied", "O-GONE", None),
         ]
     );
     assert_eq!(rpc.total_calls(), calls, "no RPC");
 }
 
 #[tokio::test]
-async fn cancel_and_batch_cancel_reject_per_order_no_rpc() {
+async fn cancel_and_batch_cancel_deny_per_order_no_rpc() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let (client, mut rx, cache) = connected(rpc.clone()).await;
@@ -2793,30 +2792,30 @@ async fn cancel_and_batch_cancel_reject_per_order_no_rpc() {
         ))
         .unwrap();
     assert_eq!(
-        rejections(&drained_orders(&mut rx), spot),
+        denials(&drained_orders(&mut rx), spot),
         [
-            nothing_rests("CancelRejected", "O-C1", vid(711)),
-            nothing_rests("CancelRejected", "O-C2", vid(712)),
-            nothing_rests("CancelRejected", "O-C3", None),
+            nothing_rests("CancelDenied", "O-C1", vid(711)),
+            nothing_rests("CancelDenied", "O-C2", vid(712)),
+            nothing_rests("CancelDenied", "O-C3", None),
         ]
     );
     assert_eq!(rpc.total_calls(), calls, "no RPC");
 }
 
-/// The command each cancel or modify rejection answers.
+/// The command each cancel or modify denial answers.
 fn causes(events: &[OrderEventAny]) -> Vec<Option<UUID4>> {
     events
         .iter()
         .map(|e| match e {
-            OrderEventAny::CancelRejected(r) => r.causation_id,
-            OrderEventAny::ModifyRejected(r) => r.causation_id,
-            other => panic!("expected a cancel or modify rejection, got {other:?}"),
+            OrderEventAny::CancelDenied(r) => r.causation_id,
+            OrderEventAny::ModifyDenied(r) => r.causation_id,
+            other => panic!("expected a cancel or modify denial, got {other:?}"),
         })
         .collect()
 }
 
 #[tokio::test]
-async fn a_rejection_names_the_command_it_refuses() {
+async fn a_denial_names_the_command_it_refuses() {
     let spot = spot_id().await;
     let (client, mut rx, cache) = connected(Arc::new(ScriptedRpc::mainnet())).await;
     cache_open(&cache, &ioc_buy("O-N1", spot, qty()), 731);
@@ -2871,7 +2870,7 @@ async fn a_rejection_names_the_command_it_refuses() {
 }
 
 #[tokio::test]
-async fn cancel_all_rejects_each_open_order_no_rpc() {
+async fn cancel_all_denies_each_open_order_no_rpc() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let (client, mut rx, cache) = connected(rpc.clone()).await;
@@ -2902,18 +2901,18 @@ async fn cancel_all_rejects_each_open_order_no_rpc() {
         .cancel_all_orders(cancel_all(spot, Some(OrderSide::Buy)))
         .unwrap();
     assert_eq!(
-        rejections(&drained_orders(&mut rx), spot),
-        [nothing_rests("CancelRejected", "O-BUY", vid(721))]
+        denials(&drained_orders(&mut rx), spot),
+        [nothing_rests("CancelDenied", "O-BUY", vid(721))]
     );
 
     client.cancel_all_orders(cancel_all(spot, None)).unwrap();
-    let mut both = rejections(&drained_orders(&mut rx), spot);
+    let mut both = denials(&drained_orders(&mut rx), spot);
     both.sort_by_key(|r| r.1.to_string());
     assert_eq!(
         both,
         [
-            nothing_rests("CancelRejected", "O-BUY", vid(721)),
-            nothing_rests("CancelRejected", "O-SELL", vid(722)),
+            nothing_rests("CancelDenied", "O-BUY", vid(721)),
+            nothing_rests("CancelDenied", "O-SELL", vid(722)),
         ]
     );
 

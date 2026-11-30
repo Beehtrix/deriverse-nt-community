@@ -8,7 +8,7 @@
 //! | Command | Order |
 //! |---|---|
 //! | `gate0` | none: the venue state record |
-//! | `ioc-nomatch` | LIMIT GTC BUY `LIVE_QTY` (a local reject, nothing sent), then LIMIT IOC BUY `LIVE_QTY` at best bid × 0.95 |
+//! | `ioc-nomatch` | LIMIT GTC BUY `LIVE_QTY` (denied locally, nothing sent), then LIMIT IOC BUY `LIVE_QTY` at best bid × 0.95 |
 //! | `ioc-fill` | LIMIT IOC BUY `LIVE_QTY` at best ask × 1.01 |
 //! | `sell-back` | MARKET SELL `--qty q`, `0.02 ≤ q ≤ 0.03` (`--qty` only here) |
 //!
@@ -73,7 +73,6 @@ use nautilus_deriverse::decode::logs::{
 use nautilus_deriverse::decode::spot::order_count;
 use nautilus_deriverse::execution::{
     read_spot_state, DeriverseExecutionClient, SpotState, ACCOUNT_STATE_INTERVAL_SECS,
-    DERIVERSE_UNSUPPORTED_ORDER_TYPE,
 };
 use nautilus_deriverse::factories::DeriverseExecutionClientFactory;
 use nautilus_deriverse::rpc::{DeriverseRpcClient, SolanaRpc};
@@ -91,8 +90,10 @@ const NOMATCH_PX_FACTOR: f64 = 0.95;
 const FILL_PX_FACTOR: f64 = 1.01;
 /// Longer than the spec §4 bound of 398 300 ms.
 const TERMINAL_WAIT: Duration = Duration::from_secs(420);
-/// The GTC check: its events are emitted synchronously by `submit_order`.
+/// The GTC check: its event is emitted synchronously by `submit_order`.
 const GTC_WAIT: Duration = Duration::from_secs(2);
+/// The GTC check's `OrderDenied` reason (spec §1.4).
+const GTC_DENIED: &str = "UNSUPPORTED_TIME_IN_FORCE: GTC";
 /// After the terminal event: an `AccountState` (the order task's spec §1.8
 /// read, else the interval read). Two interval periods: the next interval
 /// read starts within one, and its reads finish inside the second.
@@ -252,6 +253,7 @@ fn state_of(dir: &VenueDirectory, spot: Option<&SpotState>) -> State {
 /// An order event, at the venue's raw scales.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 enum Step {
+    Denied(String),
     Submitted,
     Accepted(String),
     Rejected { reason: String, due_post_only: bool },
@@ -273,6 +275,7 @@ struct FillStep {
 
 fn step(ev: &OrderEventAny, asset_decs: u32, crncy_decs: u32) -> Step {
     match ev {
+        OrderEventAny::Denied(e) => Step::Denied(e.reason.to_string()),
         OrderEventAny::Submitted(_) => Step::Submitted,
         OrderEventAny::Accepted(e) => Step::Accepted(e.venue_order_id.to_string()),
         OrderEventAny::Rejected(e) => Step::Rejected {
@@ -502,18 +505,11 @@ fn verdict_gate0(s: &State, pair: Pair) -> Verdict {
     v
 }
 
-/// The LIMIT GTC local reject: exactly `[Submitted,
-/// Rejected(DERIVERSE_UNSUPPORTED_ORDER_TYPE, due_post_only = false)]` and no
-/// `deriverse tx:` line.
+/// The LIMIT GTC local denial: exactly `[Denied(GTC_DENIED)]`, so no
+/// `Submitted`, and no `deriverse tx:` line.
 fn verdict_gtc(gtc: &Run) -> Verdict {
     let mut v = Verdict::default();
-    let want = [
-        Step::Submitted,
-        Step::Rejected {
-            reason: DERIVERSE_UNSUPPORTED_ORDER_TYPE.to_owned(),
-            due_post_only: false,
-        },
-    ];
+    let want = [Step::Denied(GTC_DENIED.to_owned())];
     v.check(gtc.steps == want, || {
         format!("GTC events {:?}, expected {want:?}", gtc.steps)
     });
@@ -1052,8 +1048,13 @@ impl Live {
                         false
                     }
                 };
-                *terminal |=
-                    closed || matches!(e, OrderEventAny::Rejected(_) | OrderEventAny::Canceled(_));
+                *terminal |= closed
+                    || matches!(
+                        e,
+                        OrderEventAny::Denied(_)
+                            | OrderEventAny::Rejected(_)
+                            | OrderEventAny::Canceled(_)
+                    );
             }
             ExecutionEvent::Account(s) if *terminal => run.account_after = Some(balances(s)),
             _ => {}
@@ -1351,11 +1352,7 @@ mod tests {
     }
 
     fn gtc_ok() -> Run {
-        run(
-            vec![Step::Submitted, rejected(DERIVERSE_UNSUPPORTED_ORDER_TYPE)],
-            0,
-            None,
-        )
+        run(vec![Step::Denied(GTC_DENIED.to_owned())], 0, None)
     }
 
     /// A passing `ioc-nomatch`: (IOC run, pre, post).
@@ -1456,13 +1453,21 @@ mod tests {
         let mut gtc_sent = gtc_ok();
         gtc_sent.signatures.push("gtc".to_owned());
         let mut gtc_accepted = gtc_ok();
-        gtc_accepted.steps[1] = Step::Accepted(VID.to_owned());
-        let mut gtc_post_only = gtc_ok();
-        gtc_post_only.steps[1] = Step::Rejected {
-            reason: DERIVERSE_UNSUPPORTED_ORDER_TYPE.to_owned(),
-            due_post_only: true,
-        };
-        for gtc in [&gtc_sent, &gtc_accepted, &gtc_post_only] {
+        gtc_accepted.steps = vec![Step::Submitted, Step::Accepted(VID.to_owned())];
+        // The rejected family, and a denial after `Submitted`.
+        let mut gtc_rejected = gtc_ok();
+        gtc_rejected.steps = vec![Step::Submitted, rejected(GTC_DENIED)];
+        let mut gtc_submitted = gtc_ok();
+        gtc_submitted.steps.insert(0, Step::Submitted);
+        let mut gtc_other_reason = gtc_ok();
+        gtc_other_reason.steps = vec![Step::Denied("UNSUPPORTED_ORDER_TYPE: LIMIT".to_owned())];
+        for gtc in [
+            &gtc_sent,
+            &gtc_accepted,
+            &gtc_rejected,
+            &gtc_submitted,
+            &gtc_other_reason,
+        ] {
             assert!(!verdict_gtc(gtc).pass(), "{gtc:?}");
             assert!(!verdict_ioc_nomatch(gtc, &accepted, Some(&landed), &pre, &post, PAIR).pass());
         }

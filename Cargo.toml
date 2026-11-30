@@ -68,6 +68,14 @@ getrandom = "0.2"
 hex = "0.4"
 # Paused-clock tests of the account-state interval (tests/exec_client.rs).
 tokio = { version = "1", features = ["test-util"] }
+# A `LiveNode` around the clients (tests/node_contract.rs, examples/node.rs).
+# Dev-only: the library builds no kernel.
+nautilus-live = { version = "0.68.0", default-features = false, features = ["node"] }
+nautilus-trading = "0.68.0"
+
+[[example]]
+name = "drv-node"
+path = "examples/node.rs"
 
 [[bin]]
 name = "drv-capture"
