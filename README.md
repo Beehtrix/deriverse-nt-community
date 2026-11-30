@@ -244,6 +244,12 @@ The bundled tools (`drv-probe`, `drv-capture`, `drv-setup`, `drv-spot-order`,
 `drv-exec-live`) take the same three settings as flags: `--rpc-url <url>`,
 `--ws-url <url>` and `--api-key-file <path>`.
 
+Rate limits: a read the provider answers with HTTP 429 waits the `Retry-After`
+it names (1 s if it names none, 5 s at most) and is sent again, three sends in
+all. An order whose send is refused with HTTP 429, 401 or 403 is rejected at
+once (`OrderRejected`, the provider's message as the reason) and not sent
+again: your strategy decides whether to resubmit.
+
 ### Execution
 
 Placing orders needs a funded Solana wallet and an activated Deriverse account.

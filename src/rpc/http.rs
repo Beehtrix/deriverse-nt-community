@@ -2,12 +2,15 @@
 //! (pacifica precedent). Every call POSTs a `{"jsonrpc":"2.0",...}` envelope
 //! to the configured `rpc_url`. A JSON-RPC `error` member on
 //! `sendTransaction` maps to `SendError::Definitive` with the RPC error
-//! string verbatim (spec §1.6) and the simulation's transaction error;
-//! every other transport/HTTP failure maps to
-//! `SendError::Transport` (send) or `anyhow` errors (reads).
+//! string verbatim (spec §1.6) and the simulation's transaction error, and
+//! so does a send answered HTTP 401, 403 or 429 (refused before any node
+//! saw it); every other transport/HTTP failure maps to
+//! `SendError::Transport` (send) or `anyhow` errors (reads). A read answered
+//! HTTP 429 is waited out and sent again, a bounded number of times.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use base64::Engine as _;
 use nautilus_network::http::{HttpClient, Method};
@@ -36,6 +39,26 @@ pub fn decode_account_data(data: &Value) -> anyhow::Result<Vec<u8>> {
         }
         other => anyhow::bail!("unsupported account encoding: {other}"),
     }
+}
+
+/// Times a read is sent while each answer is HTTP 429.
+const RATE_LIMIT_ATTEMPTS: u32 = 3;
+/// The wait before a retry when the 429 names none.
+const RETRY_AFTER_DEFAULT: Duration = Duration::from_secs(1);
+/// The longest wait before a retry, whatever the 429 names.
+const RETRY_AFTER_MAX: Duration = Duration::from_secs(5);
+
+/// The wait a 429 asks for: `Retry-After` in whole seconds, capped at
+/// [`RETRY_AFTER_MAX`]; [`RETRY_AFTER_DEFAULT`] when the header is absent or
+/// not a number of seconds (an HTTP date).
+fn retry_after(headers: &HashMap<String, String>) -> Duration {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+        .and_then(|(_, value)| value.trim().parse::<u64>().ok())
+        .map_or(RETRY_AFTER_DEFAULT, |secs| {
+            Duration::from_secs(secs).min(RETRY_AFTER_MAX)
+        })
 }
 
 #[derive(Debug)]
@@ -81,24 +104,43 @@ impl DeriverseRpcClient {
             .map(|key| HashMap::from([(API_KEY_HEADER.to_string(), key.expose().to_string())]))
     }
 
-    /// POST one JSON-RPC call; returns the `result` member. A JSON-RPC
-    /// `error` member becomes `Err` carrying the error text VERBATIM.
+    /// POST one JSON-RPC read; returns the `result` member. A JSON-RPC
+    /// `error` member becomes `Err` carrying the error text VERBATIM. An
+    /// HTTP 429 is waited out ([`retry_after`]) and the read sent again, up
+    /// to [`RATE_LIMIT_ATTEMPTS`] sends; the last 429 is an `Err` like any
+    /// other HTTP status ≥ 400.
     async fn call(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        let resp = self
-            .client
-            .request(
-                Method::POST,
-                self.rpc_url.clone(),
-                None,
-                self.auth_headers(),
-                Some(serde_json::to_vec(&body)?),
-                None,
-                None,
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("rpc {method}: {e}"))?;
+        let body = serde_json::to_vec(
+            &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        )?;
+        let mut attempt = 1;
+        let resp = loop {
+            let resp = self
+                .client
+                .request(
+                    Method::POST,
+                    self.rpc_url.clone(),
+                    None,
+                    self.auth_headers(),
+                    Some(body.clone()),
+                    None,
+                    None,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("rpc {method}: {e}"))?;
+            if resp.status.as_u16() != 429 || attempt == RATE_LIMIT_ATTEMPTS {
+                break resp;
+            }
+            let wait = retry_after(&resp.headers);
+            log::warn!(
+                "deriverse rpc {method}: HTTP 429, attempt {attempt} of {RATE_LIMIT_ATTEMPTS}; \
+                 retrying in {} ms",
+                wait.as_millis()
+            );
+            tokio::time::sleep(wait).await;
+            attempt += 1;
+        };
         let status = resp.status.as_u16();
         anyhow::ensure!(
             status < 400,
@@ -342,6 +384,20 @@ impl SolanaRpc for DeriverseRpcClient {
             .await
             .map_err(|e| SendError::Transport(e.to_string()))?;
         let status = resp.status.as_u16();
+        if matches!(status, 401 | 403 | 429) {
+            // Refused at the door (credential, rate limit): no node saw the
+            // transaction. A reject now, never a retry and never Pending.
+            let rpc_error = serde_json::from_slice::<Value>(&resp.body)
+                .ok()
+                .and_then(|v| v.get("error").cloned());
+            return Err(match rpc_error {
+                Some(err) => definitive_reject(&err),
+                None => SendError::Definitive {
+                    reason: format!("HTTP {status}: {}", String::from_utf8_lossy(&resp.body)),
+                    err: None,
+                },
+            });
+        }
         if status >= 500 {
             // Gateway/edge failure — the tx may still have reached the leader.
             return Err(SendError::Transport(format!(
@@ -484,6 +540,44 @@ mod tests {
         std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     ) {
+        spawn_reply_server(responses.into_iter().map(Reply::ok).collect()).await
+    }
+
+    /// One scripted HTTP reply: its status line, extra header lines and body.
+    struct Reply {
+        status: &'static str,
+        headers: &'static [&'static str],
+        body: String,
+    }
+
+    impl Reply {
+        fn ok(body: String) -> Self {
+            Self {
+                status: "200 OK",
+                headers: &[],
+                body,
+            }
+        }
+
+        /// A 429 whose body is not JSON, as a gateway's rate limiter sends.
+        fn too_many_requests(headers: &'static [&'static str]) -> Self {
+            Self {
+                status: "429 Too Many Requests",
+                headers,
+                body: "rate limit exceeded".to_string(),
+            }
+        }
+    }
+
+    /// `spawn_capture_server` with each connection's reply scripted in
+    /// full; a request beyond the script finds no listener.
+    async fn spawn_reply_server(
+        responses: Vec<Reply>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -492,7 +586,7 @@ mod tests {
         let heads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let captured_heads = std::sync::Arc::clone(&heads);
         tokio::spawn(async move {
-            for resp_body in responses {
+            for reply in responses {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     return;
                 };
@@ -528,10 +622,12 @@ mod tests {
                     }
                 };
                 captured.lock().unwrap().push(body);
+                let extra: String = reply.headers.iter().map(|h| format!("{h}\r\n")).collect();
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    resp_body.len(),
-                    resp_body
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.status,
+                    reply.body.len(),
+                    reply.body
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
                 let _ = sock.shutdown().await;
@@ -596,6 +692,110 @@ mod tests {
         .unwrap();
         let shown = format!("{client:?}");
         assert!(!shown.contains("3f9a"), "{shown}");
+    }
+
+    fn plain_client(url: String) -> DeriverseRpcClient {
+        DeriverseRpcClient::new(
+            url,
+            crate::common::consts::PROGRAM_ID.to_string(),
+            Commitment::Confirmed,
+            5,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_read_answered_429_waits_retry_after_then_is_answered() {
+        let (url, _bodies, heads) = spawn_reply_server(vec![
+            Reply::too_many_requests(&["Retry-After: 1"]),
+            Reply::ok(SLOT_REPLY.to_string()),
+        ])
+        .await;
+        let began = std::time::Instant::now();
+        assert_eq!(plain_client(url).get_slot().await.unwrap(), 361_000_500);
+        let waited = began.elapsed();
+        assert_eq!(heads.lock().unwrap().len(), 2, "one retry");
+        assert!(
+            waited >= std::time::Duration::from_millis(950),
+            "waited {waited:?}, Retry-After was 1 s"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_answered_429_on_every_attempt_is_an_error_after_three() {
+        let limited = || Reply::too_many_requests(&["Retry-After: 0"]);
+        let (url, _bodies, heads) =
+            spawn_reply_server(vec![limited(), limited(), limited(), limited()]).await;
+        let err = plain_client(url)
+            .get_slot()
+            .await
+            .expect_err("rate limited");
+        assert!(err.to_string().contains("HTTP 429"), "{err}");
+        assert_eq!(heads.lock().unwrap().len(), RATE_LIMIT_ATTEMPTS as usize);
+    }
+
+    #[test]
+    fn retry_after_reads_whole_seconds_with_a_default_and_a_cap() {
+        let header = |v: &str| HashMap::from([("retry-after".to_string(), v.to_string())]);
+        assert_eq!(retry_after(&header("2")), Duration::from_secs(2));
+        assert_eq!(retry_after(&header("0")), Duration::ZERO);
+        assert_eq!(retry_after(&header("3600")), RETRY_AFTER_MAX);
+        // An HTTP date, or no header: the default.
+        assert_eq!(
+            retry_after(&header("Wed, 21 Oct 2026 07:28:00 GMT")),
+            RETRY_AFTER_DEFAULT
+        );
+        assert_eq!(retry_after(&HashMap::new()), RETRY_AFTER_DEFAULT);
+        let title_case = HashMap::from([("Retry-After".to_string(), "2".to_string())]);
+        assert_eq!(retry_after(&title_case), Duration::from_secs(2));
+    }
+
+    /// A send the endpoint refused before any node saw it: rejected now,
+    /// sent once, never left pending.
+    #[tokio::test]
+    async fn a_send_refused_at_the_door_is_a_definitive_reject_sent_once() {
+        for status in ["429 Too Many Requests", "401 Unauthorized", "403 Forbidden"] {
+            let (url, _bodies, heads) = spawn_reply_server(vec![
+                Reply {
+                    status,
+                    headers: &["Retry-After: 0"],
+                    body: "refused".to_string(),
+                },
+                Reply::ok(r#"{"jsonrpc":"2.0","id":1,"result":"sig111"}"#.to_string()),
+            ])
+            .await;
+            let err = plain_client(url)
+                .send_transaction("AQID")
+                .await
+                .expect_err("refused");
+            let SendError::Definitive { reason, err } = err else {
+                panic!("{status}: expected Definitive, got {err}");
+            };
+            assert_eq!(reason, format!("HTTP {}: refused", &status[..3]));
+            assert_eq!(err, None);
+            assert_eq!(heads.lock().unwrap().len(), 1, "{status}: sent once");
+        }
+    }
+
+    /// The same refusal with a JSON-RPC error body keeps the node's message.
+    #[tokio::test]
+    async fn a_send_answered_429_with_a_json_rpc_error_keeps_its_message() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32429,"message":"one send in flight per key"}}"#;
+        let (url, _bodies, _heads) = spawn_reply_server(vec![Reply {
+            status: "429 Too Many Requests",
+            headers: &[],
+            body: body.to_string(),
+        }])
+        .await;
+        let err = plain_client(url)
+            .send_transaction("AQID")
+            .await
+            .expect_err("refused");
+        let SendError::Definitive { reason, .. } = err else {
+            panic!("expected Definitive, got {err}");
+        };
+        assert_eq!(reason, "one send in flight per key");
     }
 
     /// Both configs build their client through `rpc_client()`: a config
