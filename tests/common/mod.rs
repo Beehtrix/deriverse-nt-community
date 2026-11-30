@@ -206,6 +206,8 @@ struct State {
     accounts: HashMap<String, Account>,
     failing_accounts: Vec<String>,
     account_calls: Vec<(String, Option<(u64, u64)>)>,
+    /// `get_account_info` calls waiting at the gate (`hold_account_reads`).
+    account_reads_waiting: usize,
     program_accounts: HashMap<String, Vec<(String, Vec<u8>)>>,
     blockhash_fails: bool,
     send_results: VecDeque<Result<(), SendError>>,
@@ -268,6 +270,8 @@ pub fn tx_signature(tx_base64: &str) -> String {
 
 pub struct ScriptedRpc {
     state: Mutex<State>,
+    /// While `true`, `get_account_info` records its call and waits.
+    account_reads_held: tokio::sync::watch::Sender<bool>,
 }
 
 impl ScriptedRpc {
@@ -276,6 +280,7 @@ impl ScriptedRpc {
     pub fn empty() -> Self {
         Self {
             state: Mutex::new(State::default()),
+            account_reads_held: tokio::sync::watch::Sender::new(false),
         }
     }
 
@@ -395,6 +400,19 @@ impl ScriptedRpc {
         self.st().account_calls.clone()
     }
 
+    /// While held, a `get_account_info` call waits before it is answered;
+    /// releasing answers every waiter from the accounts as they are then.
+    pub fn hold_account_reads(&self, held: bool) {
+        self.account_reads_held.send_replace(held);
+    }
+
+    /// `get_account_info` calls that found the gate held, their caller
+    /// still waiting or gone.
+    #[must_use]
+    pub fn account_reads_waiting(&self) -> usize {
+        self.st().account_reads_waiting
+    }
+
     /// The `get_signature_status` calls for `signature`.
     #[must_use]
     pub fn status_calls(&self, signature: &str) -> usize {
@@ -419,8 +437,17 @@ impl SolanaRpc for ScriptedRpc {
         pubkey: &str,
         data_slice: Option<(u64, u64)>,
     ) -> anyhow::Result<Option<(u64, Vec<u8>)>> {
+        self.st()
+            .account_calls
+            .push((pubkey.to_string(), data_slice));
+        let mut held = self.account_reads_held.subscribe();
+        if *held.borrow_and_update() {
+            self.st().account_reads_waiting += 1;
+            while *held.borrow_and_update() {
+                held.changed().await.expect("the mock outlives its calls");
+            }
+        }
         let mut st = self.st();
-        st.account_calls.push((pubkey.to_string(), data_slice));
         let answer = if st.failing_accounts.iter().any(|p| p == pubkey) {
             Err(anyhow::anyhow!(
                 "scripted getAccountInfo failure for {pubkey}"

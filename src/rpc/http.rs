@@ -48,13 +48,30 @@ const RETRY_AFTER_DEFAULT: Duration = Duration::from_secs(1);
 /// The longest wait before a retry, whatever the 429 names.
 const RETRY_AFTER_MAX: Duration = Duration::from_secs(5);
 
+/// The response header a 429's wait is read from. The framework's client
+/// hands back only the response headers it was built to keep.
+const RETRY_AFTER_HEADER: &str = "retry-after";
+/// Characters of an HTTP error body carried into an error or a reject
+/// reason: a fronted provider's refusal is a page of HTML.
+const BODY_EXCERPT_CHARS: usize = 200;
+
+/// `body` as text: whole, or its first [`BODY_EXCERPT_CHARS`] characters and
+/// its size.
+fn body_excerpt(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    match text.char_indices().nth(BODY_EXCERPT_CHARS) {
+        None => text.into_owned(),
+        Some((cut, _)) => format!("{}… ({} bytes)", &text[..cut], body.len()),
+    }
+}
+
 /// The wait a 429 asks for: `Retry-After` in whole seconds, capped at
 /// [`RETRY_AFTER_MAX`]; [`RETRY_AFTER_DEFAULT`] when the header is absent or
 /// not a number of seconds (an HTTP date).
 fn retry_after(headers: &HashMap<String, String>) -> Duration {
     headers
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+        .find(|(name, _)| name.eq_ignore_ascii_case(RETRY_AFTER_HEADER))
         .and_then(|(_, value)| value.trim().parse::<u64>().ok())
         .map_or(RETRY_AFTER_DEFAULT, |secs| {
             Duration::from_secs(secs).min(RETRY_AFTER_MAX)
@@ -85,7 +102,8 @@ impl DeriverseRpcClient {
     ) -> anyhow::Result<Self> {
         let mut headers = HashMap::new();
         headers.insert("Content-Type".to_string(), "application/json".to_string());
-        let client = HttpClient::new(headers, vec![], vec![], None, Some(timeout_secs), None)
+        let kept = vec![RETRY_AFTER_HEADER.to_string()];
+        let client = HttpClient::new(headers, kept, vec![], None, Some(timeout_secs), None)
             .map_err(|e| anyhow::anyhow!("failed to create HTTP client: {e}"))?;
         Ok(Self {
             rpc_url,
@@ -145,7 +163,7 @@ impl DeriverseRpcClient {
         anyhow::ensure!(
             status < 400,
             "rpc {method} HTTP {status}: {}",
-            String::from_utf8_lossy(&resp.body)
+            body_excerpt(&resp.body)
         );
         let v: Value = serde_json::from_slice(&resp.body)
             .map_err(|e| anyhow::anyhow!("rpc {method} decode: {e}"))?;
@@ -393,7 +411,7 @@ impl SolanaRpc for DeriverseRpcClient {
             return Err(match rpc_error {
                 Some(err) => definitive_reject(&err),
                 None => SendError::Definitive {
-                    reason: format!("HTTP {status}: {}", String::from_utf8_lossy(&resp.body)),
+                    reason: format!("HTTP {status}: {}", body_excerpt(&resp.body)),
                     err: None,
                 },
             });
@@ -402,7 +420,7 @@ impl SolanaRpc for DeriverseRpcClient {
             // Gateway/edge failure — the tx may still have reached the leader.
             return Err(SendError::Transport(format!(
                 "HTTP {status}: {}",
-                String::from_utf8_lossy(&resp.body)
+                body_excerpt(&resp.body)
             )));
         }
         let v: Value = serde_json::from_slice(&resp.body)
@@ -707,8 +725,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_read_answered_429_waits_retry_after_then_is_answered() {
+        // 2 s: not the wait a 429 without the header gets.
+        assert_ne!(Duration::from_secs(2), RETRY_AFTER_DEFAULT);
         let (url, _bodies, heads) = spawn_reply_server(vec![
-            Reply::too_many_requests(&["Retry-After: 1"]),
+            Reply::too_many_requests(&["Retry-After: 2"]),
             Reply::ok(SLOT_REPLY.to_string()),
         ])
         .await;
@@ -717,9 +737,79 @@ mod tests {
         let waited = began.elapsed();
         assert_eq!(heads.lock().unwrap().len(), 2, "one retry");
         assert!(
-            waited >= std::time::Duration::from_millis(950),
-            "waited {waited:?}, Retry-After was 1 s"
+            waited >= std::time::Duration::from_millis(1_950),
+            "waited {waited:?}, Retry-After was 2 s"
         );
+    }
+
+    /// A fronted provider's refusal: a page of HTML, not a line of text.
+    fn html_page() -> String {
+        format!("<html>{}TAIL</html>", "x".repeat(10_000))
+    }
+
+    /// The text holds the page's start and its size, and not the page.
+    fn assert_bounded(text: &str, status: u16) {
+        let shown: String = text.chars().take(120).collect();
+        assert!(
+            text.contains(&format!("HTTP {status}: <html>xxx")),
+            "{shown}"
+        );
+        assert!(text.len() < 400, "{} bytes of text: {shown}", text.len());
+        assert!(!text.contains("TAIL"), "the body's end is in the text");
+        let size = format!("{} bytes", html_page().len());
+        assert!(text.contains(&size), "no \"{size}\": {shown}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_send_carries_an_excerpt_of_the_body() {
+        let (url, _bodies, _heads) = spawn_reply_server(vec![Reply {
+            status: "403 Forbidden",
+            headers: &[],
+            body: html_page(),
+        }])
+        .await;
+        let err = plain_client(url)
+            .send_transaction("AQID")
+            .await
+            .expect_err("refused");
+        let SendError::Definitive { reason, .. } = err else {
+            panic!("expected Definitive, got {err}");
+        };
+        assert_bounded(&reason, 403);
+    }
+
+    #[tokio::test]
+    async fn a_send_answered_5xx_carries_an_excerpt_of_the_body() {
+        let (url, _bodies, _heads) = spawn_reply_server(vec![Reply {
+            status: "502 Bad Gateway",
+            headers: &[],
+            body: html_page(),
+        }])
+        .await;
+        let err = plain_client(url)
+            .send_transaction("AQID")
+            .await
+            .expect_err("gateway");
+        let SendError::Transport(text) = err else {
+            panic!("expected Transport, got {err}");
+        };
+        assert_bounded(&text, 502);
+    }
+
+    #[tokio::test]
+    async fn a_read_answered_an_error_status_carries_an_excerpt_of_the_body() {
+        let (url, _bodies, _heads) = spawn_reply_server(vec![Reply {
+            status: "403 Forbidden",
+            headers: &[],
+            body: html_page(),
+        }])
+        .await;
+        let err = plain_client(url)
+            .get_slot()
+            .await
+            .expect_err("refused")
+            .to_string();
+        assert_bounded(&err, 403);
     }
 
     #[tokio::test]

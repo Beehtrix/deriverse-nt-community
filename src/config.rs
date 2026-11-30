@@ -1,12 +1,16 @@
 //! Client configs (spec §2.5 — field names/types verbatim).
 //! `program_id`/`program_version` default to the mainnet constants;
 //! overriding BOTH selects devnet. `keypair_path` and `api_key_path` are
-//! PATHS (the values never appear in logs/Debug/errors — Invariant 10; the
-//! paths themselves are not secret and may be shown). `rpc_url` and `ws_url`
+//! PATHS (the values never appear in this crate's logs, Debug or errors —
+//! Invariant 10, with its two limits outside the crate; the paths
+//! themselves are not secret and may be shown). `rpc_url` and `ws_url`
 //! carry no credential: a keyed provider is authenticated by `api_key_path`
-//! (spec §2.7).
+//! (spec §2.7), and the key goes to the endpoints the config names, never
+//! to a default one.
 
 use std::path::PathBuf;
+
+use tokio_tungstenite::tungstenite::http::Uri;
 
 use crate::common::consts::{
     DEFAULT_RPC_HTTP_URL, DEFAULT_RPC_WS_URL, PROGRAM_ID, PROGRAM_VERSION,
@@ -25,14 +29,22 @@ pub struct EndpointArgs {
 }
 
 impl EndpointArgs {
-    /// `Err` when one of the flags is the last argument or is followed by
-    /// another flag: its value is missing.
+    /// `Err` when one of the flags has no value (it is the last argument or
+    /// is followed by another flag), is given more than once, or is written
+    /// `--flag=value`.
     pub fn parse(args: &[String]) -> anyhow::Result<Self> {
         let value = |flag: &str| -> anyhow::Result<Option<String>> {
-            let Some(at) = args.iter().position(|a| a == flag) else {
+            let joined = |a: &String| a.strip_prefix(flag).is_some_and(|v| v.starts_with('='));
+            anyhow::ensure!(
+                !args.iter().any(joined),
+                "{flag}=<value> is not read: write {flag} <value>"
+            );
+            let mut at = (0..args.len()).filter(|i| args[*i] == flag);
+            let Some(first) = at.next() else {
                 return Ok(None);
             };
-            match args.get(at + 1) {
+            anyhow::ensure!(at.next().is_none(), "{flag} is given more than once");
+            match args.get(first + 1) {
                 Some(v) if !v.starts_with("--") => Ok(Some(v.clone())),
                 _ => anyhow::bail!("{flag} needs a value"),
             }
@@ -45,9 +57,45 @@ impl EndpointArgs {
     }
 }
 
-/// The key of `api_key_path`, when one is configured.
-fn load_api_key(api_key_path: Option<&PathBuf>) -> anyhow::Result<Option<ApiKey>> {
-    api_key_path.map(|path| ApiKey::load(path)).transpose()
+/// The key file of the endpoint at `url`: `api_key_path` when the config
+/// names that endpoint, none when it is a default one (`url` is `None`).
+/// `Err` when a key is configured and the config names neither endpoint.
+fn endpoint_key_path<'a>(
+    url: Option<&String>,
+    other_url: Option<&String>,
+    api_key_path: Option<&'a PathBuf>,
+) -> anyhow::Result<Option<&'a PathBuf>> {
+    let Some(path) = api_key_path else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        url.is_some() || other_url.is_some(),
+        "api_key_path is set and neither rpc_url nor ws_url is: a key is sent only to an \
+         endpoint the config names"
+    );
+    Ok(url.map(|_| path))
+}
+
+/// The key in the file at `key_path`, when the endpoint has one.
+fn load_api_key(key_path: Option<&PathBuf>) -> anyhow::Result<Option<ApiKey>> {
+    key_path.map(|path| ApiKey::load(path)).transpose()
+}
+
+/// `<host>[:<port>] (api key)` or `(no api key)`. The host only: a URL's
+/// user, path and query may hold a credential.
+fn describe_endpoint(url: &str, keyed: bool) -> String {
+    let host = url.parse::<Uri>().ok().and_then(|uri| {
+        let host = uri.host()?.to_string();
+        Some(
+            uri.port_u16()
+                .map_or(host.clone(), |port| format!("{host}:{port}")),
+        )
+    });
+    format!(
+        "{} ({})",
+        host.as_deref().unwrap_or("<a url without a host>"),
+        if keyed { "api key" } else { "no api key" }
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -90,24 +138,51 @@ impl DeriverseDataClientConfig {
         self
     }
 
+    fn rpc_key_path(&self) -> anyhow::Result<Option<&PathBuf>> {
+        endpoint_key_path(
+            self.rpc_url.as_ref(),
+            self.ws_url.as_ref(),
+            self.api_key_path.as_ref(),
+        )
+    }
+
+    fn ws_key_path(&self) -> anyhow::Result<Option<&PathBuf>> {
+        endpoint_key_path(
+            self.ws_url.as_ref(),
+            self.rpc_url.as_ref(),
+            self.api_key_path.as_ref(),
+        )
+    }
+
+    /// Where this config points, for an operator to read: `rpc <host> (api
+    /// key), ws <host> (no api key)`. `Err` as the client builders are.
+    pub fn endpoints(&self) -> anyhow::Result<String> {
+        Ok(format!(
+            "rpc {}, ws {}",
+            describe_endpoint(&self.effective_rpc_url(), self.rpc_key_path()?.is_some()),
+            describe_endpoint(&self.effective_ws_url(), self.ws_key_path()?.is_some()),
+        ))
+    }
+
     /// The HTTP client of this config's endpoint, authenticated by the key
-    /// of `api_key_path` when set.
+    /// of `api_key_path` when `rpc_url` is set.
     pub fn rpc_client(&self) -> anyhow::Result<DeriverseRpcClient> {
         DeriverseRpcClient::new(
             self.effective_rpc_url(),
             self.effective_program_id(),
             self.commitment,
             self.http_timeout_secs,
-            load_api_key(self.api_key_path.as_ref())?,
+            load_api_key(self.rpc_key_path()?)?,
         )
     }
 
-    /// The websocket client of this config's endpoint, authenticated alike.
+    /// The websocket client of this config's endpoint, authenticated by the
+    /// key of `api_key_path` when `ws_url` is set.
     pub fn subscription_client(&self) -> anyhow::Result<DeriverseRpcSubscriptionClient> {
         Ok(DeriverseRpcSubscriptionClient::new(
             self.effective_ws_url(),
             self.commitment,
-            load_api_key(self.api_key_path.as_ref())?,
+            load_api_key(self.ws_key_path()?)?,
         ))
     }
 
@@ -184,11 +259,28 @@ impl DeriverseExecClientConfig {
         self
     }
 
+    fn rpc_key_path(&self) -> anyhow::Result<Option<&PathBuf>> {
+        endpoint_key_path(
+            self.rpc_url.as_ref(),
+            self.ws_url.as_ref(),
+            self.api_key_path.as_ref(),
+        )
+    }
+
+    /// Where this config points, for an operator to read: `rpc <host> (api
+    /// key)`. `Err` as `rpc_client` is for the key.
+    pub fn endpoints(&self) -> anyhow::Result<String> {
+        Ok(format!(
+            "rpc {}",
+            describe_endpoint(&self.effective_rpc_url(), self.rpc_key_path()?.is_some()),
+        ))
+    }
+
     /// The HTTP client of this config's endpoint, authenticated by the key
-    /// of `api_key_path` when set. `Err` at `Commitment::Processed`: the
-    /// expiry proof (spec Invariant 5) reads the block height at this
-    /// commitment and holds on a finalized bank, and the node refuses
-    /// `getTransaction` below `confirmed`.
+    /// of `api_key_path` when `rpc_url` is set. `Err` at
+    /// `Commitment::Processed`: the expiry proof (spec Invariant 5) reads
+    /// the block height at this commitment and holds on a finalized bank,
+    /// and the node refuses `getTransaction` below `confirmed`.
     pub fn rpc_client(&self) -> anyhow::Result<DeriverseRpcClient> {
         anyhow::ensure!(
             self.commitment != Commitment::Processed,
@@ -200,7 +292,7 @@ impl DeriverseExecClientConfig {
             self.effective_program_id(),
             self.commitment,
             self.http_timeout_secs,
-            load_api_key(self.api_key_path.as_ref())?,
+            load_api_key(self.rpc_key_path()?)?,
         )
     }
 
@@ -337,10 +429,166 @@ mod tests {
         assert!(data.rpc_client().is_ok());
     }
 
+    /// `--rpc-url=https://p` was read as no flag at all, and of two
+    /// `--rpc-url` the second was dropped: both ran on a default endpoint.
+    #[test]
+    fn an_endpoint_flag_joined_to_its_value_or_repeated_is_an_error() {
+        for (args, says) in [
+            (
+                argv(&["drv-probe", "version", "--rpc-url=https://rpc.example"]),
+                "--rpc-url=",
+            ),
+            (
+                argv(&["drv-probe", "soak", "--ws-url=wss://rpc.example"]),
+                "--ws-url=",
+            ),
+            (
+                argv(&["drv-probe", "soak", "--api-key-file=/secrets/k"]),
+                "--api-key-file=",
+            ),
+            (
+                argv(&[
+                    "drv-probe",
+                    "version",
+                    "--rpc-url",
+                    "https://a.example",
+                    "--rpc-url",
+                    "https://b.example",
+                ]),
+                "--rpc-url is given more than once",
+            ),
+        ] {
+            let err = EndpointArgs::parse(&args).expect_err("refused").to_string();
+            assert!(err.contains(says), "{args:?}: {err}");
+        }
+    }
+
+    /// A file that is not there: a builder errs exactly when it reads the
+    /// key, and only a key that was read can be sent.
+    fn unreadable_key() -> Option<PathBuf> {
+        Some(PathBuf::from("/nonexistent/provider-key"))
+    }
+
+    /// Reads at a keyed provider, feed on the default endpoint: the key
+    /// stays with the provider. And the mirror.
+    #[test]
+    fn a_default_endpoint_is_built_without_the_key() {
+        let reads_at_provider = DeriverseDataClientConfig {
+            rpc_url: Some("https://rpc.example".to_string()),
+            api_key_path: unreadable_key(),
+            ..Default::default()
+        };
+        assert!(reads_at_provider.rpc_client().is_err(), "named: keyed");
+        assert!(
+            reads_at_provider.subscription_client().is_ok(),
+            "the default websocket endpoint read the key"
+        );
+        let feed_at_provider = DeriverseDataClientConfig {
+            ws_url: Some("wss://rpc.example".to_string()),
+            api_key_path: unreadable_key(),
+            ..Default::default()
+        };
+        assert!(
+            feed_at_provider.subscription_client().is_err(),
+            "named: keyed"
+        );
+        assert!(
+            feed_at_provider.rpc_client().is_ok(),
+            "the default HTTP endpoint read the key"
+        );
+        let exec = DeriverseExecClientConfig {
+            ws_url: Some("wss://rpc.example".to_string()),
+            api_key_path: unreadable_key(),
+            ..Default::default()
+        };
+        assert!(
+            exec.rpc_client().is_ok(),
+            "the default HTTP endpoint read the key"
+        );
+    }
+
+    /// A key and no endpoint named: nothing to send it to but a default.
+    #[test]
+    fn a_key_with_no_endpoint_named_is_an_error() {
+        let key_path = std::env::temp_dir().join(format!("{}-apikey-nowhere", std::process::id()));
+        std::fs::write(&key_path, "k-9d4e-secret\n").expect("write key file");
+        let data = DeriverseDataClientConfig {
+            api_key_path: Some(key_path.clone()),
+            ..Default::default()
+        };
+        let exec = DeriverseExecClientConfig {
+            api_key_path: Some(key_path),
+            ..Default::default()
+        };
+        for err in [
+            data.rpc_client().map(|_| ()).expect_err("data rpc"),
+            data.subscription_client().map(|_| ()).expect_err("data ws"),
+            exec.rpc_client().map(|_| ()).expect_err("exec rpc"),
+        ] {
+            let err = err.to_string();
+            assert!(err.contains("api_key_path"), "{err}");
+            assert!(!err.contains("9d4e"), "{err}");
+        }
+    }
+
+    /// What a bin prints at start: the host of each endpoint and whether
+    /// the key goes to it, and nothing else of the URL.
+    #[test]
+    fn endpoints_names_hosts_and_key_use_and_nothing_else_of_a_url() {
+        let default = DeriverseDataClientConfig::default();
+        assert_eq!(
+            default.endpoints().expect("default"),
+            "rpc rpc-mainnet.deriverse.io (no api key), ws rpc-mainnet.deriverse.io (no api key)"
+        );
+        let url = "https://user:pw-SECRET@rpc.example:8899/v1/path-SECRET?token=q-SECRET";
+        let data = DeriverseDataClientConfig {
+            rpc_url: Some(url.to_string()),
+            api_key_path: unreadable_key(),
+            ..Default::default()
+        };
+        assert_eq!(
+            data.endpoints().expect("data"),
+            "rpc rpc.example:8899 (api key), ws rpc-mainnet.deriverse.io (no api key)"
+        );
+        let exec = DeriverseExecClientConfig {
+            rpc_url: Some(url.to_string()),
+            api_key_path: unreadable_key(),
+            ..Default::default()
+        };
+        assert_eq!(
+            exec.endpoints().expect("exec"),
+            "rpc rpc.example:8899 (api key)"
+        );
+        let feed_only = DeriverseExecClientConfig {
+            ws_url: Some("wss://rpc.example".to_string()),
+            api_key_path: unreadable_key(),
+            ..Default::default()
+        };
+        assert_eq!(
+            feed_only.endpoints().expect("exec, feed only"),
+            "rpc rpc-mainnet.deriverse.io (no api key)"
+        );
+        let hostless = DeriverseExecClientConfig {
+            rpc_url: Some("not a url SECRET".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            hostless.endpoints().expect("hostless"),
+            "rpc <a url without a host> (no api key)"
+        );
+        let nowhere = DeriverseDataClientConfig {
+            api_key_path: unreadable_key(),
+            ..Default::default()
+        };
+        assert!(nowhere.endpoints().is_err());
+    }
+
     #[test]
     fn a_missing_api_key_file_fails_the_client_build_and_names_the_path() {
         let path = PathBuf::from("/nonexistent/provider-key");
         let config = DeriverseDataClientConfig {
+            rpc_url: Some("https://rpc.example".to_string()),
+            ws_url: Some("wss://rpc.example".to_string()),
             api_key_path: Some(path.clone()),
             ..Default::default()
         };

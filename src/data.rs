@@ -489,9 +489,16 @@ impl DeriverseDataClient {
                             .iter().map(|(k, v)| (*k, v.clone())).collect();
                         for (id, meta) in subs {
                             let account = meta.account.to_string();
-                            let fetched = rpc
-                                .get_account_info(&account, Some((0, INSTR_SNAPSHOT_LEN as u64)))
-                                .await;
+                            // The session's end stops the pass at its read
+                            // (Invariant 18): nothing is emitted after it.
+                            let fetched = tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => return,
+                                fetched = rpc.get_account_info(
+                                    &account,
+                                    Some((0, INSTR_SNAPSHOT_LEN as u64)),
+                                ) => fetched,
+                            };
                             let Ok(Some((slot, bytes))) = fetched else {
                                 log::warn!("deriverse reconcile fetch failed for {id}");
                                 continue;

@@ -1,5 +1,5 @@
 //! Operator probe (read-only). Subcommands:
-//!   version           — getSlot/getBlockHeight sanity on the default RPC
+//!   version           — getSlot/getBlockHeight sanity on the RPC endpoint
 //!   account [--instr 0] — fetch + decode the instrument snapshot, print TOB
 //!   soak --minutes N [--instr 0] — M1a acceptance 4: drive the REAL
 //!       DeriverseDataClient (connect → subscribe_quotes), drain QuoteTicks
@@ -8,6 +8,7 @@
 //!       emitted), ≥1 REST reconcile agreement. Exits non-zero on failure.
 //! Endpoint flags (every subcommand): `--rpc-url <url>`, `--ws-url <url>`,
 //! `--api-key-file <path>` (the key travels as a header, never in a URL).
+//! The first line on stderr names the endpoints the run uses.
 
 use std::str::FromStr;
 
@@ -44,16 +45,20 @@ fn arg(name: &str, default: &str) -> String {
 // spawned drains capture a clone before crossing to the NT runtime).
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        // At trace this module logs the websocket handshake request whole,
+        // the API key header included.
+        .filter_module("tungstenite::handshake::client", log::LevelFilter::Debug)
+        .init();
     let cmd = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "version".to_string());
     let endpoint = EndpointArgs::parse(&std::env::args().collect::<Vec<_>>())?;
     let cfg = DeriverseDataClientConfig::default().with_endpoint(&endpoint);
+    eprintln!("endpoints: {}", cfg.endpoints()?);
     match cmd.as_str() {
         "version" => {
             let rpc = cfg.rpc_client()?;
-            println!("rpc: {}", cfg.effective_rpc_url());
             println!("slot: {}", rpc.get_slot().await?);
             println!("block height: {}", rpc.get_block_height().await?);
         }

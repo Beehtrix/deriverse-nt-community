@@ -77,6 +77,7 @@ async fn main() -> anyhow::Result<()> {
         ..Default::default()
     }
     .with_endpoint(&endpoint);
+    eprintln!("endpoints: {}", cfg.endpoints()?);
     match cmd.as_str() {
         "keygen" => {
             anyhow::ensure!(

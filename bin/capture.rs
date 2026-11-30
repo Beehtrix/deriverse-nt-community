@@ -1,5 +1,5 @@
-//! Fixture capture, read-only, default mainnet RPC, no credentials; writes
-//! the bytes + a sidecar under tests/fixtures/.
+//! Fixture capture, read-only; writes the bytes + a sidecar under
+//! tests/fixtures/.
 //! - `--account instr` (default; M1a acceptance 3): the WSOL/USDC (instr 0)
 //!   account's 2344-byte snapshot region → `instr{i}_mainnet.{bin,json}`.
 //! - `--account spot-client-infos` (M1c, spec §1.8): instr `i`'s whole
@@ -7,6 +7,7 @@
 //!
 //! Endpoint flags (every subcommand): `--rpc-url <url>`, `--ws-url <url>`,
 //! `--api-key-file <path>` (the key travels as a header, never in a URL).
+//! The first line on stderr names the endpoint the run uses.
 //!
 //! Usage: drv-capture [--account instr|spot-client-infos] [--instr 0]
 //!                    [--out-dir crates/adapters/deriverse/tests/fixtures]
@@ -43,6 +44,7 @@ async fn main() -> anyhow::Result<()> {
     );
     let endpoint = EndpointArgs::parse(&std::env::args().collect::<Vec<_>>())?;
     let cfg = DeriverseDataClientConfig::default().with_endpoint(&endpoint);
+    eprintln!("endpoints: {}", cfg.endpoints()?);
     let rpc = cfg.rpc_client()?;
     let program_id = Pubkey::from_str(PROGRAM_ID)?;
     let dir = resolve_directory(&rpc, &program_id, PROGRAM_VERSION).await?;

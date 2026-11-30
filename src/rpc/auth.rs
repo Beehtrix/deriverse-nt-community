@@ -1,7 +1,10 @@
 //! RPC provider credential (spec §2.7): an API key read from a file and sent
 //! as the [`API_KEY_HEADER`] header of every HTTP request and websocket
-//! handshake. The key's value never appears in a URL, a log, an error or
-//! `Debug` output (Invariant 10); the file's path may.
+//! handshake of a transport built with it. The key's value never appears in
+//! a URL, an error, `Debug` output or a log record this crate writes
+//! (Invariant 10); the file's path may. Outside the crate: at `trace`,
+//! `tungstenite::handshake::client` logs the handshake request with its
+//! headers, and the HTTP client follows a redirect with the header.
 
 use std::fmt;
 use std::path::Path;
@@ -23,16 +26,21 @@ impl ApiKey {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("cannot read API key file {display}: {e}"))?;
         Self::from_content(&raw).ok_or_else(|| {
-            anyhow::anyhow!("API key file {display} must hold one key of visible ASCII characters")
+            anyhow::anyhow!(
+                "API key file {display} must hold one key of visible ASCII characters, and not \
+                 a keypair (a JSON byte array)"
+            )
         })
     }
 
-    /// `None` unless the trimmed content is one run of visible ASCII: what
-    /// an HTTP header value can carry.
+    /// `None` unless the trimmed content is one run of visible ASCII (what
+    /// an HTTP header value can carry) that is not a JSON byte array: the
+    /// wallet keypair file (`tx::keys`) is one such run too.
     pub(crate) fn from_content(raw: &str) -> Option<Self> {
         let key = raw.trim();
-        (!key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic()))
-            .then(|| Self(key.to_string()))
+        let visible = !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic());
+        let keypair = serde_json::from_str::<Vec<u8>>(key).is_ok();
+        (visible && !keypair).then(|| Self(key.to_string()))
     }
 
     /// The key's value, for the header and nothing else.
@@ -81,6 +89,21 @@ mod tests {
         let missing = std::env::temp_dir().join(format!("{}-apikey-missing", std::process::id()));
         let err = ApiKey::load(&missing).expect_err("missing").to_string();
         assert!(err.contains(&missing.display().to_string()), "{err}");
+    }
+
+    /// `drv-setup keygen` writes the wallet keypair as one line of visible
+    /// ASCII: a path swapped for the key file's would send it as a header.
+    #[test]
+    fn a_keypair_file_is_not_an_api_key() {
+        let keypair: Vec<u8> = (0..64).collect();
+        let content = serde_json::to_string(&keypair).expect("json");
+        let path = key_file("keypair", &content);
+        let err = ApiKey::load(&path)
+            .map(|_| ())
+            .expect_err("a keypair file")
+            .to_string();
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(!err.contains("12,13"), "{err}");
     }
 
     #[test]

@@ -12,7 +12,8 @@
 //! | `ioc-fill` | LIMIT IOC BUY `LIVE_QTY` at best ask × 1.01 |
 //! | `sell-back` | MARKET SELL `--qty q`, `0.02 ≤ q ≤ 0.03` (`--qty` only here) |
 //!
-//! A run appends JSON lines to `--out`: `run`, `pre_state`, one `event` per
+//! A run appends JSON lines to `--out`: `run` (the command, the signer and
+//! the endpoints: host and key use), `pre_state`, one `event` per
 //! execution event, `tx` (the order's own transaction reports, read by
 //! `get_transaction` on the signature the client logged), `post_state` and
 //! `verdict`; it exits 0 iff the verdict passes. A state line holds the
@@ -1122,6 +1123,8 @@ async fn run() -> anyhow::Result<bool> {
         ..Default::default()
     }
     .with_endpoint(&EndpointArgs::parse(&argv)?);
+    let endpoints = cfg.endpoints()?;
+    eprintln!("endpoints: {endpoints}");
     let venue = Venue::open(&cfg).await?;
     let pair = venue.pair();
     let mut out = Out::open(&args.out)?;
@@ -1130,6 +1133,7 @@ async fn run() -> anyhow::Result<bool> {
         json!({
             "cmd": format!("{:?}", args.cmd),
             "signer": venue.ctx.signer.to_string(),
+            "endpoints": endpoints,
             "ts_ns": get_atomic_clock_realtime().get_time_ns().as_u64(),
         }),
     )?;

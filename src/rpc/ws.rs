@@ -187,7 +187,7 @@ impl DeriverseRpcSubscriptionClient {
                 if end == SessionEnd::Cancelled {
                     break;
                 }
-                if began.elapsed() >= RECONNECT_DELAY_MAX {
+                if end == SessionEnd::Dropped && began.elapsed() >= RECONNECT_DELAY_MAX {
                     delay = RECONNECT_DELAY_MIN;
                 }
                 log::warn!("deriverse ws: reconnecting in {} ms", delay.as_millis());
@@ -208,17 +208,25 @@ impl DeriverseRpcSubscriptionClient {
 }
 
 /// Delay before the first reconnect. It doubles after every session, up to
-/// [`RECONNECT_DELAY_MAX`], and returns here after a session that lasted
-/// that long: a socket the peer drops sooner counts as a failed attempt,
-/// whether the drop came before the handshake or after it.
+/// [`RECONNECT_DELAY_MAX`], and returns here after a session whose socket
+/// came up and that lasted that long: a connect that fails, and a socket
+/// the peer drops sooner, count as failed attempts.
 const RECONNECT_DELAY_MIN: Duration = Duration::from_millis(250);
 const RECONNECT_DELAY_MAX: Duration = Duration::from_secs(10);
+/// The longest one connect (TCP, TLS and the upgrade) may take. A peer that
+/// accepts and never answers the upgrade ends here, a failed connect.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, PartialEq, Eq)]
 enum SessionEnd {
-    /// `disconnect` was called; the socket is closed.
+    /// `disconnect` was called; the socket, or the connect in progress,
+    /// is closed.
     Cancelled,
-    /// The connect failed, or the socket ended, erred or went stale.
+    /// No socket came up: the connect failed or went unanswered for
+    /// [`CONNECT_TIMEOUT`]. Never a session that lasted, however long the
+    /// connect took.
+    ConnectFailed,
+    /// The socket ended, erred or went stale.
     Dropped,
 }
 
@@ -236,7 +244,7 @@ async fn run_session(
         Ok(request) => request,
         Err(e) => {
             log::error!("deriverse ws url: {e}");
-            return SessionEnd::Dropped;
+            return SessionEnd::ConnectFailed;
         }
     };
     if let Some(key) = api_key {
@@ -244,12 +252,26 @@ async fn run_session(
         value.set_sensitive(true);
         request.headers_mut().insert(API_KEY_HEADER, value);
     }
-    let mut socket = match tokio_tungstenite::connect_async(request).await {
-        Ok((socket, _resp)) => socket,
-        Err(e) => {
-            log::error!("deriverse ws connect failed: {e}");
-            return SessionEnd::Dropped;
-        }
+    let connect = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request));
+    // `cancel` first: a connect that completes as the session ends must not
+    // go on to subscribe.
+    let mut socket = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return SessionEnd::Cancelled,
+        connected = connect => match connected {
+            Ok(Ok((socket, _resp))) => socket,
+            Ok(Err(e)) => {
+                log::error!("deriverse ws connect failed: {e}");
+                return SessionEnd::ConnectFailed;
+            }
+            Err(_) => {
+                log::error!(
+                    "deriverse ws connect: no answer in {} s",
+                    CONNECT_TIMEOUT.as_secs()
+                );
+                return SessionEnd::ConnectFailed;
+            }
+        },
     };
     let mut next_id: u64 = 1;
     {
@@ -551,6 +573,75 @@ mod tests {
             &client.registry,
         );
         assert_eq!(rx.try_recv().unwrap(), 361_000_200);
+    }
+
+    /// A client with one subscription, connecting to a listener of this
+    /// test's: the peer decides when, and whether, the upgrade is answered.
+    async fn connecting_client() -> (
+        DeriverseRpcSubscriptionClient,
+        tokio::net::TcpListener,
+        mpsc::UnboundedReceiver<u64>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let client = DeriverseRpcSubscriptionClient::new(
+            format!("ws://{}", listener.local_addr().expect("addr")),
+            Commitment::Confirmed,
+            None,
+        );
+        let slots = client.slot_subscribe();
+        client.connect();
+        (client, listener, slots)
+    }
+
+    /// The peer answers the upgrade only after `disconnect`: an actor still
+    /// inside its connect would finish it and subscribe on a session that
+    /// has ended.
+    #[tokio::test]
+    async fn disconnect_during_the_handshake_ends_the_actor_before_it_subscribes() {
+        let (client, listener, _slots) = connecting_client().await;
+        let (tcp, _) = listener.accept().await.expect("accept");
+        client.disconnect();
+        let Ok(mut socket) = tokio_tungstenite::accept_async(tcp).await else {
+            return; // the client had gone before the upgrade
+        };
+        let frame = tokio::time::timeout(Duration::from_secs(1), socket.next()).await;
+        assert!(
+            !matches!(frame, Ok(Some(Ok(Message::Text(_))))),
+            "a frame was sent after disconnect: {frame:?}"
+        );
+    }
+
+    /// The peer accepts TCP and never answers the upgrade. On the paused
+    /// clock every wait ends as soon as the runtime is idle, at its exact
+    /// length: the actor's connect bound, then its reconnect delay, and
+    /// this test's 60 s last. An unanswered connect is a failed attempt:
+    /// the delay after the second is twice the delay after the first.
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_the_peer_never_answers_is_abandoned_and_retried_with_a_growing_delay() {
+        let (client, listener, _slots) = connecting_client().await;
+        let mut held = Vec::new();
+        let mut accepted_at = Vec::new();
+        for nth in 1..=3 {
+            let accepted = tokio::time::timeout(Duration::from_secs(60), listener.accept()).await;
+            let Ok(socket) = accepted else {
+                panic!("no connect number {nth} in 60 s: the actor is parked in the one before");
+            };
+            held.push(socket.expect("accept"));
+            accepted_at.push(tokio::time::Instant::now());
+        }
+        client.disconnect();
+        assert_eq!(
+            [
+                accepted_at[1] - accepted_at[0],
+                accepted_at[2] - accepted_at[1]
+            ],
+            [
+                CONNECT_TIMEOUT + RECONNECT_DELAY_MIN,
+                CONNECT_TIMEOUT + 2 * RECONNECT_DELAY_MIN
+            ]
+        );
     }
 
     #[test]

@@ -113,6 +113,7 @@ async fn main() -> anyhow::Result<()> {
         ..Default::default()
     }
     .with_endpoint(&endpoint);
+    eprintln!("endpoints: {}", cfg.endpoints()?);
     let key = load_signing_key(Path::new(&keypair_path))?;
     let signer = signer_pubkey(&key);
     let rpc = Arc::new(cfg.rpc_client()?);

@@ -32,8 +32,9 @@ use nautilus_deriverse::common::enums::Commitment;
 use nautilus_deriverse::config::DeriverseDataClientConfig;
 use nautilus_deriverse::data::DeriverseDataClient;
 use nautilus_deriverse::rpc::ws::DeriverseRpcSubscriptionClient;
+use nautilus_deriverse::rpc::SolanaRpc;
 
-use common::{eventually, instr_snapshot_with_tob, ScriptedRpc};
+use common::{eventually, instr0_pubkey, instr_snapshot_with_tob, ScriptedRpc};
 
 /// One accepted socket: its outbound frames and the server-side ids of its
 /// `accountSubscribe` requests.
@@ -317,6 +318,47 @@ async fn reset_closes_the_socket_and_a_new_subscription_delivers() {
 
     assert_quote_arrives(&server, &mut rx, FIRST_SLOT + 100, BOOK_TWO).await;
     assert_eq!((server.accepted(), server.open()), (2, 1));
+}
+
+/// The reconcile pass is waiting on its read of the instrument when `stop`
+/// ends the session. The read is then answered with a book no quote has
+/// shown: a pass that outlived the session would emit it.
+#[tokio::test]
+async fn a_reconcile_pass_waiting_on_a_read_emits_nothing_after_stop() {
+    let server = PubsubServer::serving().await;
+    let (tx, mut rx) = mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let config = DeriverseDataClientConfig {
+        ws_url: Some(server.url.clone()),
+        reconcile_interval_secs: 1,
+        ..DeriverseDataClientConfig::default()
+    };
+    let mut client = DeriverseDataClient::new(ClientId::from("DERIVERSE"), config)
+        .expect("data client")
+        .with_rpc(Arc::clone(&rpc) as Arc<dyn SolanaRpc>);
+    client.connect().await.expect("connect");
+    subscribe(&mut client);
+
+    rpc.hold_account_reads(true);
+    eventually(|| rpc.account_reads_waiting() == 1).await;
+    client.stop().expect("stop");
+    while rx.try_recv().is_ok() {}
+    rpc.set_account(
+        &instr0_pubkey(),
+        &[FIRST_SLOT],
+        instr_snapshot_with_tob(BOOK_ONE.0, BOOK_ONE.1),
+    );
+    rpc.hold_account_reads(false);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let after_stop: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            DataEvent::Data(Data::Quote(quote)) => Some(quote.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(after_stop.is_empty(), "quotes after stop: {after_stop:?}");
 }
 
 /// Without a delay the actor reconnects as fast as the peer closes: hundreds

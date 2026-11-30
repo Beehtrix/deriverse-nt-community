@@ -120,6 +120,7 @@ Because Deriverse has no gateway, this adapter speaks Solana directly:
 | Market-data client (`data.rs`, `factories.rs`) | **Live-proven on Solana mainnet**, wired into Nautilus |
 | Order execution **through Nautilus**, spot | **Live-proven on Solana mainnet** — IOC-only. See [Execution](#execution) below |
 | Order execution, resting orders (GTC LIMIT, post-only, reduce-only, modify, cancel) | **Not implemented** — rejected locally, nothing sent |
+| Dropping a quote subscription (`unsubscribe_quotes`) | **Not implemented** — a subscription stays fed, and is fed again after every reconnect, until the client is reset |
 | Perpetual futures | Fixture-proven, waiting on the venue's perp launch |
 | Python bindings | Not started |
 
@@ -218,9 +219,22 @@ Every field is optional and defaults to Deriverse mainnet:
 `rpc_url` and `ws_url`, here and in the exec config, carry no credential: no
 key in the path or query. A keyed provider is authenticated by header: put the
 key in a file (one line) and set `api_key_path`, in both configs. The adapter
-sends it as `x-api-key` on every HTTP request and websocket handshake. Like the
-wallet key, its value never appears in a log, an error or `Debug` output; only
-the path does.
+sends it as `x-api-key` on every HTTP request and websocket handshake to an
+endpoint you set, and never to a default one. With `rpc_url` set and `ws_url`
+left out, reads and orders go to your provider with the key, and the feed runs
+on Deriverse's endpoint without it. `api_key_path` with neither URL set is an
+error, and so is a key file that holds a wallet keypair.
+
+Like the wallet key, the API key's value never appears in an error, in `Debug`
+output or in a log line this crate writes; only the path does. Two limits sit
+in the libraries underneath:
+
+- At `trace` level the websocket library logs each handshake request whole,
+  the key header included. Keep `tungstenite::handshake::client` at `debug` or
+  above in your logger. `drv-probe` does.
+- The HTTP client follows redirects and keeps the header on them: an endpoint
+  that redirects to another host passes your key to that host. The endpoint
+  that can do this already holds the key.
 
 An endpoint works when it takes no credential in its URL and serves
 `accountSubscribe`, `getProgramAccounts` with `memcmp` and `dataSlice` (the
@@ -242,13 +256,26 @@ let data_config = DeriverseDataClientConfig {
 
 The bundled tools (`drv-probe`, `drv-capture`, `drv-setup`, `drv-spot-order`,
 `drv-exec-live`) take the same three settings as flags: `--rpc-url <url>`,
-`--ws-url <url>` and `--api-key-file <path>`.
+`--ws-url <url>` and `--api-key-file <path>`, each with a space before its
+value. `--flag=value` and a flag given twice are refused. Every tool's first
+line of output names the endpoints it resolved, hosts only, and whether the
+key goes to each:
+
+```
+endpoints: rpc my-private-rpc.example.com (api key), ws rpc-mainnet.deriverse.io (no api key)
+```
+
+`drv-exec-live` writes the same in the `run` line of its output file.
 
 Rate limits: a read the provider answers with HTTP 429 waits the `Retry-After`
 it names (1 s if it names none, 5 s at most) and is sent again, three sends in
 all. An order whose send is refused with HTTP 429, 401 or 403 is rejected at
-once (`OrderRejected`, the provider's message as the reason) and not sent
-again: your strategy decides whether to resubmit.
+once and not sent again: your strategy decides whether to resubmit. The reason
+of that `OrderRejected` is the provider's JSON-RPC message, or the first 200
+characters of a body that is not JSON-RPC. The reject rests on one assumption:
+a provider that answers a send with 401, 403 or 429 did not forward the
+transaction. If yours can answer so after forwarding it, a rejected order can
+still land.
 
 ### Execution
 
