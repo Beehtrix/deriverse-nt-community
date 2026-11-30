@@ -17,33 +17,34 @@ use std::str::FromStr;
 use solana_pubkey::Pubkey;
 
 use nautilus_deriverse::common::consts::{INSTR_SNAPSHOT_LEN, PROGRAM_ID, PROGRAM_VERSION};
-use nautilus_deriverse::config::{DeriverseDataClientConfig, EndpointArgs};
+use nautilus_deriverse::config::{CliArgs, DeriverseDataClientConfig};
 use nautilus_deriverse::decode::instr::decode_instr_account;
 use nautilus_deriverse::decode::spot::spot_client_info;
 use nautilus_deriverse::rpc::SolanaRpc;
 use nautilus_deriverse::tx::accounts::{resolve_directory, spot_client_infos_address};
 
-fn arg(name: &str, default: &str) -> String {
-    let args: Vec<String> = std::env::args().collect();
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .cloned()
-        .unwrap_or_else(|| default.to_string())
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     env_logger::init();
-    let account = arg("--account", "instr");
-    let instr_id: u32 = arg("--instr", "0").parse()?;
-    let out_dir = arg("--out-dir", "crates/adapters/deriverse/tests/fixtures");
+    let cli = CliArgs::parse(
+        &std::env::args().collect::<Vec<_>>(),
+        &["--account", "--instr", "--out-dir"],
+        &[],
+    )?;
+    anyhow::ensure!(
+        cli.subcommand().is_none(),
+        "drv-capture takes no subcommand"
+    );
+    let account = cli.value("--account").unwrap_or("instr");
+    let instr_id: u32 = cli.value("--instr").unwrap_or("0").parse()?;
+    let out_dir = cli
+        .value("--out-dir")
+        .unwrap_or("crates/adapters/deriverse/tests/fixtures");
     anyhow::ensure!(
         account == "instr" || account == "spot-client-infos",
         "--account must be instr or spot-client-infos, got {account}"
     );
-    let endpoint = EndpointArgs::parse(&std::env::args().collect::<Vec<_>>())?;
-    let cfg = DeriverseDataClientConfig::default().with_endpoint(&endpoint);
+    let cfg = DeriverseDataClientConfig::default().with_endpoint(&cli.endpoint());
     eprintln!("endpoints: {}", cfg.endpoints()?);
     let rpc = cfg.rpc_client()?;
     let program_id = Pubkey::from_str(PROGRAM_ID)?;

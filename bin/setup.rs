@@ -23,24 +23,12 @@ use ed25519_dalek::SigningKey;
 use solana_pubkey::Pubkey;
 
 use nautilus_deriverse::common::consts::{TOKEN_PROGRAM, USDC_MINT};
-use nautilus_deriverse::config::{DeriverseExecClientConfig, EndpointArgs};
+use nautilus_deriverse::config::{CliArgs, DeriverseExecClientConfig};
 use nautilus_deriverse::rpc::{DeriverseRpcClient, SolanaRpc};
 use nautilus_deriverse::tx::accounts::{associated_token_address, resolve_directory, VenueContext};
 use nautilus_deriverse::tx::build::{DepositArgs, TxBuilder};
 use nautilus_deriverse::tx::keys::{load_signing_key, signer_pubkey};
 use nautilus_deriverse::tx::send::{SubmitOutcome, TxSender};
-
-fn arg(name: &str) -> Option<String> {
-    let args: Vec<String> = std::env::args().collect();
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .cloned()
-}
-
-fn required(name: &str) -> anyhow::Result<String> {
-    arg(name).ok_or_else(|| anyhow::anyhow!("missing required {name} <value>"))
-}
 
 async fn context(
     cfg: &DeriverseExecClientConfig,
@@ -69,19 +57,23 @@ async fn ata_balance(rpc: &DeriverseRpcClient, ata: &Pubkey) -> anyhow::Result<O
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let cmd = std::env::args().nth(1).unwrap_or_default();
-    let keypair_path = required("--keypair")?;
-    let endpoint = EndpointArgs::parse(&std::env::args().collect::<Vec<_>>())?;
+    let cli = CliArgs::parse(
+        &std::env::args().collect::<Vec<_>>(),
+        &["--keypair", "--usdc"],
+        &[],
+    )?;
+    let cmd = cli.subcommand().unwrap_or_default();
+    let keypair_path = cli.required("--keypair")?;
     let cfg = DeriverseExecClientConfig {
-        keypair_path: Some(keypair_path.clone().into()),
+        keypair_path: Some(keypair_path.into()),
         ..Default::default()
     }
-    .with_endpoint(&endpoint);
+    .with_endpoint(&cli.endpoint());
     eprintln!("endpoints: {}", cfg.endpoints()?);
-    match cmd.as_str() {
+    match cmd {
         "keygen" => {
             anyhow::ensure!(
-                !std::path::Path::new(&keypair_path).exists(),
+                !std::path::Path::new(keypair_path).exists(),
                 "{keypair_path} already exists — refusing to overwrite"
             );
             let mut seed = [0u8; 32];
@@ -97,13 +89,13 @@ async fn main() -> anyhow::Result<()> {
                     .write(true)
                     .create_new(true)
                     .mode(0o600)
-                    .open(&keypair_path)?;
+                    .open(keypair_path)?;
                 f.write_all(json.as_bytes())?;
             }
             println!("pubkey: {}", signer_pubkey(&key));
         }
         "check" => {
-            let key = load_signing_key(Path::new(&keypair_path))?;
+            let key = load_signing_key(Path::new(keypair_path))?;
             let signer = signer_pubkey(&key);
             let rpc = cfg.rpc_client()?;
             let ctx = context(&cfg, &rpc, signer).await?;
@@ -132,12 +124,12 @@ async fn main() -> anyhow::Result<()> {
             );
         }
         "init-deposit" => {
-            let usdc_amount: f64 = required("--usdc")?.parse()?;
+            let usdc_amount: f64 = cli.required("--usdc")?.parse()?;
             anyhow::ensure!(
                 usdc_amount > 0.0 && usdc_amount <= 11.0,
                 "M1a budget cap: 0 < usdc <= 11"
             );
-            let key = load_signing_key(Path::new(&keypair_path))?;
+            let key = load_signing_key(Path::new(keypair_path))?;
             let signer = signer_pubkey(&key);
             let rpc = Arc::new(cfg.rpc_client()?);
             let ctx = context(&cfg, rpc.as_ref(), signer).await?;

@@ -45,7 +45,7 @@ use crate::common::consts::{DERIVERSE_VENUE, INSTR_SNAPSHOT_LEN, PRICE_PRECISION
 use crate::common::symbol::{spot_symbol, token_currency};
 use crate::config::DeriverseDataClientConfig;
 use crate::decode::instr::{decode_instr_account, InstrSnapshot};
-use crate::rpc::ws::DeriverseRpcSubscriptionClient;
+use crate::rpc::ws::{AccountNotification, DeriverseRpcSubscriptionClient};
 use crate::rpc::SolanaRpc;
 use crate::tx::accounts::{resolve_directory, InstrMeta, VenueDirectory};
 
@@ -373,7 +373,19 @@ impl DeriverseDataClient {
     /// Subscribe `meta`'s instrument account on this session's socket and
     /// turn its notifications into quotes of `id`.
     fn spawn_quote_drain(&self, id: InstrumentId, meta: InstrMeta) {
-        let mut rx = self.ws.account_subscribe(meta.account.to_string());
+        let rx = self.ws.account_subscribe(meta.account.to_string());
+        self.drain_quotes(id, meta, rx);
+    }
+
+    /// Turn the notifications of `rx` into quotes of `id` until this session
+    /// ends. Apart from `spawn_quote_drain` so that a test hands it a
+    /// receiver with a notification already queued.
+    fn drain_quotes(
+        &self,
+        id: InstrumentId,
+        meta: InstrMeta,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<AccountNotification>,
+    ) {
         let sender = get_data_event_sender();
         let freshness = self.freshness.clone();
         let instruments = Arc::clone(&self.instruments);
@@ -383,6 +395,7 @@ impl DeriverseDataClient {
         get_runtime().spawn(async move {
             loop {
                 tokio::select! {
+                    biased;
                     () = cancel.cancelled() => break,
                     maybe = rx.recv() => {
                         let Some(n) = maybe else { break };
@@ -424,6 +437,7 @@ impl DeriverseDataClient {
         get_runtime().spawn(async move {
             loop {
                 tokio::select! {
+                    biased;
                     () = cancel.cancelled() => break,
                     maybe = slot_rx.recv() => {
                         let Some(slot) = maybe else { break };
@@ -439,6 +453,7 @@ impl DeriverseDataClient {
             let mut tick = tokio::time::interval(Duration::from_secs(2));
             loop {
                 tokio::select! {
+                    biased;
                     () = cancel.cancelled() => break,
                     _ = tick.tick() => {
                         let hb = freshness.heartbeat_slot();
@@ -482,6 +497,7 @@ impl DeriverseDataClient {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
+                    biased;
                     () = cancel.cancelled() => break,
                     _ = tick.tick() => {
                         let subs: Vec<(InstrumentId, InstrMeta)> = subscriptions
@@ -829,6 +845,60 @@ mod tests {
         assert_eq!(
             instrument.base_currency().expect("base currency").precision,
             9
+        );
+    }
+
+    /// A notification is queued when the session ends. The drain polls the
+    /// session's end before its queue and reads nothing; polling the two in
+    /// random order, it read the notification in about half the sessions.
+    #[tokio::test]
+    async fn a_quote_drain_reads_nothing_queued_at_the_session_end() {
+        use nautilus_common::live::runner::replace_data_event_sender;
+
+        let (events, mut emitted) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+        replace_data_event_sender(events);
+        let mut client = DeriverseDataClient::new(
+            ClientId::from("DERIVERSE"),
+            DeriverseDataClientConfig::default(),
+        )
+        .expect("data client");
+        let id = InstrumentId::from("WSOL-USDC.DERIVERSE");
+        let meta = InstrMeta {
+            instr_id: 0,
+            account: Pubkey::new_from_array([5u8; 32]),
+            asset_token_id: 0,
+            crncy_token_id: 1,
+            asset_decs: 9,
+            crncy_decs: 6,
+            maps_address: Pubkey::new_from_array([6u8; 32]),
+            lut_address: Pubkey::new_from_array([7u8; 32]),
+        };
+        // A two-sided mainnet book: read, it becomes a quote.
+        let bytes = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/instr0_mainnet.bin"
+        ));
+        const SESSIONS: u64 = 64;
+        for session in 0..SESSIONS {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            tx.send(AccountNotification {
+                slot: 1 + session,
+                bytes: bytes.to_vec(),
+            })
+            .expect("queued");
+            client.cancel.cancel();
+            client.drain_quotes(id, meta.clone(), rx);
+            // The drain dropped its receiver: it has stopped.
+            tx.closed().await;
+            client.cancel = CancellationToken::new();
+        }
+        let quotes = std::iter::from_fn(|| emitted.try_recv().ok())
+            .filter(|event| matches!(event, DataEvent::Data(Data::Quote(_))))
+            .count();
+        assert_eq!(
+            (quotes, client.freshness.last_slot(&id)),
+            (0, None),
+            "quotes emitted after the session's end, in {SESSIONS} sessions, and the last slot read"
         );
     }
 

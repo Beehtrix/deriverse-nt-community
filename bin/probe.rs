@@ -22,20 +22,11 @@ use nautilus_model::data::Data;
 use nautilus_model::identifiers::ClientId;
 
 use nautilus_deriverse::common::consts::{PROGRAM_ID, PROGRAM_VERSION};
-use nautilus_deriverse::config::{DeriverseDataClientConfig, EndpointArgs};
+use nautilus_deriverse::config::{CliArgs, DeriverseDataClientConfig};
 use nautilus_deriverse::data::{DeriverseDataClient, FeedFreshness};
 use nautilus_deriverse::decode::instr::decode_instr_account;
 use nautilus_deriverse::rpc::SolanaRpc;
 use nautilus_deriverse::tx::accounts::resolve_directory;
-
-fn arg(name: &str, default: &str) -> String {
-    let args: Vec<String> = std::env::args().collect();
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .cloned()
-        .unwrap_or_else(|| default.to_string())
-}
 
 // current_thread flavor is LOAD-BEARING: the NT data-event sender is a
 // THREAD-LOCAL (runner.rs) — under a multithreaded runtime an await point
@@ -50,20 +41,21 @@ async fn main() -> anyhow::Result<()> {
         // the API key header included.
         .filter_module("tungstenite::handshake::client", log::LevelFilter::Debug)
         .init();
-    let cmd = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "version".to_string());
-    let endpoint = EndpointArgs::parse(&std::env::args().collect::<Vec<_>>())?;
-    let cfg = DeriverseDataClientConfig::default().with_endpoint(&endpoint);
+    let cli = CliArgs::parse(
+        &std::env::args().collect::<Vec<_>>(),
+        &["--instr", "--minutes"],
+        &[],
+    )?;
+    let cfg = DeriverseDataClientConfig::default().with_endpoint(&cli.endpoint());
     eprintln!("endpoints: {}", cfg.endpoints()?);
-    match cmd.as_str() {
+    match cli.subcommand().unwrap_or("version") {
         "version" => {
             let rpc = cfg.rpc_client()?;
             println!("slot: {}", rpc.get_slot().await?);
             println!("block height: {}", rpc.get_block_height().await?);
         }
         "account" => {
-            let instr_id: u32 = arg("--instr", "0").parse()?;
+            let instr_id: u32 = cli.value("--instr").unwrap_or("0").parse()?;
             let rpc = cfg.rpc_client()?;
             let program_id = Pubkey::from_str(PROGRAM_ID)?;
             let dir = resolve_directory(&rpc, &program_id, PROGRAM_VERSION).await?;
@@ -84,8 +76,8 @@ async fn main() -> anyhow::Result<()> {
             );
         }
         "soak" => {
-            let minutes: u64 = arg("--minutes", "5").parse()?;
-            let instr_id: u32 = arg("--instr", "0").parse()?;
+            let minutes: u64 = cli.value("--minutes").unwrap_or("5").parse()?;
+            let instr_id: u32 = cli.value("--instr").unwrap_or("0").parse()?;
             // Wire OUR OWN receiver as the NT data-event channel so the REAL
             // DataClient path is exercised end to end (acceptance 4).
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();

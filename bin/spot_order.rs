@@ -32,7 +32,7 @@ use std::sync::Arc;
 use solana_pubkey::Pubkey;
 
 use nautilus_deriverse::common::consts::{DF, USDC_MINT};
-use nautilus_deriverse::config::{DeriverseExecClientConfig, EndpointArgs};
+use nautilus_deriverse::config::{CliArgs, DeriverseExecClientConfig};
 use nautilus_deriverse::decode::client::{
     client_spot_token_balance, decode_client_primary, qty_target_from_balance,
 };
@@ -46,21 +46,16 @@ use nautilus_deriverse::tx::build::{
 use nautilus_deriverse::tx::keys::{load_signing_key, signer_pubkey};
 use nautilus_deriverse::tx::send::{SubmitOutcome, TxLedger, TxRecord, TxSender};
 
-fn arg(name: &str) -> Option<String> {
-    let args: Vec<String> = std::env::args().collect();
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .cloned()
-}
-
-fn flag(name: &str) -> bool {
-    std::env::args().any(|a| a == name)
-}
-
-fn required(name: &str) -> anyhow::Result<String> {
-    arg(name).ok_or_else(|| anyhow::anyhow!("missing required {name} <value>"))
-}
+const VALUE_FLAGS: &[&str] = &[
+    "--keypair",
+    "--instr",
+    "--side",
+    "--notional-usd",
+    "--qty",
+    "--offset-pct",
+    "--order-id",
+];
+const SWITCHES: &[&str] = &["--flatten", "--marketable", "--ioc", "--allow-large"];
 
 fn print_own_reports(logs: &[String]) -> (Option<i64>, bool, bool) {
     let mut order_id = None;
@@ -95,26 +90,38 @@ fn print_own_reports(logs: &[String]) -> (Option<i64>, bool, bool) {
     (order_id, saw_fill, saw_cancel)
 }
 
+/// The order `place` is about to send and the book it was priced from.
+fn placing_line(order: &NewSpotOrderArgs, side: &str, (bid, ask): (f64, f64)) -> String {
+    format!(
+        "book: bid={bid} ask={ask} | placing instr={} side={side} ioc={} price={} qty={} (~${:.2})",
+        order.instr_id,
+        order.ioc != 0,
+        order.price,
+        order.qty,
+        order.qty * order.price
+    )
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let cmd = std::env::args().nth(1).unwrap_or_default();
-    let keypair_path = required("--keypair")?;
-    let instr_id: u32 = arg("--instr").unwrap_or_else(|| "0".into()).parse()?;
-    let side_str = required("--side")?;
-    let side: u8 = match side_str.as_str() {
+    let cli = CliArgs::parse(&std::env::args().collect::<Vec<_>>(), VALUE_FLAGS, SWITCHES)?;
+    let cmd = cli.subcommand().unwrap_or_default();
+    let keypair_path = cli.required("--keypair")?;
+    let instr_id: u32 = cli.value("--instr").unwrap_or("0").parse()?;
+    let side_str = cli.required("--side")?;
+    let side: u8 = match side_str {
         "bid" => 0,
         "ask" => 1,
         other => anyhow::bail!("--side must be bid|ask, got {other}"),
     };
-    let endpoint = EndpointArgs::parse(&std::env::args().collect::<Vec<_>>())?;
     let cfg = DeriverseExecClientConfig {
-        keypair_path: Some(keypair_path.clone().into()),
+        keypair_path: Some(keypair_path.into()),
         ..Default::default()
     }
-    .with_endpoint(&endpoint);
+    .with_endpoint(&cli.endpoint());
     eprintln!("endpoints: {}", cfg.endpoints()?);
-    let key = load_signing_key(Path::new(&keypair_path))?;
+    let key = load_signing_key(Path::new(keypair_path))?;
     let signer = signer_pubkey(&key);
     let rpc = Arc::new(cfg.rpc_client()?);
     let program_id = Pubkey::from_str(&cfg.effective_program_id())?;
@@ -150,11 +157,12 @@ async fn main() -> anyhow::Result<()> {
         poll_interval_ms: cfg.signature_poll_interval_ms,
     };
 
-    match cmd.as_str() {
+    match cmd {
         "place" => {
-            let notional_arg: Option<f64> = arg("--notional-usd").map(|v| v.parse()).transpose()?;
-            let qty_arg: Option<f64> = arg("--qty").map(|v| v.parse()).transpose()?;
-            let flatten = flag("--flatten");
+            let notional_arg: Option<f64> =
+                cli.value("--notional-usd").map(str::parse).transpose()?;
+            let qty_arg: Option<f64> = cli.value("--qty").map(str::parse).transpose()?;
+            let flatten = cli.switch("--flatten");
             anyhow::ensure!(
                 usize::from(notional_arg.is_some())
                     + usize::from(qty_arg.is_some())
@@ -162,11 +170,9 @@ async fn main() -> anyhow::Result<()> {
                     == 1,
                 "exactly one sizing mode: --notional-usd | --qty | --flatten"
             );
-            let marketable = flag("--marketable") || flatten;
-            let ioc = flag("--ioc") || marketable;
-            let offset_pct: f64 = arg("--offset-pct")
-                .unwrap_or_else(|| "-30".into())
-                .parse()?;
+            let marketable = cli.switch("--marketable") || flatten;
+            let ioc = cli.switch("--ioc") || marketable;
+            let offset_pct: f64 = cli.value("--offset-pct").unwrap_or("-30").parse()?;
             // Live TOB for pricing.
             let (slot, bytes) = rpc
                 .get_account_info(&meta.account.to_string(), Some((0, 2344)))
@@ -241,7 +247,7 @@ async fn main() -> anyhow::Result<()> {
                 // exempt — an exit is never blocked.
                 let est = q * price;
                 anyhow::ensure!(
-                    est <= 6.0 || flag("--allow-large"),
+                    est <= 6.0 || cli.switch("--allow-large"),
                     "M1a budget cap: --qty x price ~= ${est:.2} > $6 (pass --allow-large to override)"
                 );
                 (q, Some(snapped_raw))
@@ -254,10 +260,6 @@ async fn main() -> anyhow::Result<()> {
                 (((notional / price) / step).round() * step, None)
             };
             anyhow::ensure!(qty > 0.0, "qty rounded to zero");
-            let est_notional = qty * price;
-            println!(
-                "book: bid={bid_px} ask={ask_px} | placing side={side_str} ioc={ioc} price={price} qty={qty} (~${est_notional:.2})"
-            );
             let order_args = NewSpotOrderArgs {
                 instr_id,
                 side,
@@ -267,6 +269,7 @@ async fn main() -> anyhow::Result<()> {
                 qty,
                 edge_price: 0.0,
             };
+            println!("{}", placing_line(&order_args, side_str, (bid_px, ask_px)));
             let ix = match qty_raw_override {
                 // Wire-exact: the balance-derived integer, never the
                 // display float (round-trip overshoot ⇒ oversell ⇒ 132).
@@ -342,7 +345,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         "cancel" => {
-            let order_id: i64 = required("--order-id")?.parse()?;
+            let order_id: i64 = cli.required("--order-id")?.parse()?;
             let ix = builder.spot_order_cancel_ix(&SpotOrderCancelArgs {
                 instr_id,
                 side,
@@ -373,4 +376,28 @@ async fn main() -> anyhow::Result<()> {
         other => anyhow::bail!("unknown subcommand: {other} (place|cancel)"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The line named the side, the price and the size, and not the
+    /// instrument: an order to the wrong one read the same.
+    #[test]
+    fn the_placing_line_names_the_instrument() {
+        let order = NewSpotOrderArgs {
+            instr_id: 3,
+            side: 0,
+            ioc: 1,
+            order_type: 0,
+            price: 76.5,
+            qty: 0.02,
+            edge_price: 0.0,
+        };
+        assert_eq!(
+            placing_line(&order, "bid", (76.7, 76.8)),
+            "book: bid=76.7 ask=76.8 | placing instr=3 side=bid ioc=true price=76.5 qty=0.02 (~$1.53)"
+        );
+    }
 }

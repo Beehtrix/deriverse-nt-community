@@ -19,8 +19,8 @@ use crate::common::enums::Commitment;
 use crate::rpc::ws::DeriverseRpcSubscriptionClient;
 use crate::rpc::{ApiKey, DeriverseRpcClient};
 
-/// The endpoint flags the bins share: `--rpc-url <url>`, `--ws-url <url>`,
-/// `--api-key-file <path>`. An absent flag leaves the config's value.
+/// The endpoint flags, taken by every bin: `--rpc-url <url>`, `--ws-url
+/// <url>`, `--api-key-file <path>`. An absent flag leaves the config's value.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EndpointArgs {
     pub rpc_url: Option<String>,
@@ -28,32 +28,113 @@ pub struct EndpointArgs {
     pub api_key_path: Option<PathBuf>,
 }
 
-impl EndpointArgs {
-    /// `Err` when one of the flags has no value (it is the last argument or
-    /// is followed by another flag), is given more than once, or is written
-    /// `--flag=value`.
-    pub fn parse(args: &[String]) -> anyhow::Result<Self> {
-        let value = |flag: &str| -> anyhow::Result<Option<String>> {
-            let joined = |a: &String| a.strip_prefix(flag).is_some_and(|v| v.starts_with('='));
-            anyhow::ensure!(
-                !args.iter().any(joined),
-                "{flag}=<value> is not read: write {flag} <value>"
-            );
-            let mut at = (0..args.len()).filter(|i| args[*i] == flag);
-            let Some(first) = at.next() else {
-                return Ok(None);
-            };
-            anyhow::ensure!(at.next().is_none(), "{flag} is given more than once");
-            match args.get(first + 1) {
-                Some(v) if !v.starts_with("--") => Ok(Some(v.clone())),
-                _ => anyhow::bail!("{flag} needs a value"),
-            }
+const ENDPOINT_FLAGS: [&str; 3] = ["--rpc-url", "--ws-url", "--api-key-file"];
+
+/// A bin's command line: `<bin> [<subcommand>] [--flag <value>]… [--switch]…`.
+/// Every argument is read or the line is refused: no flag falls back to its
+/// default because of how it was written.
+#[derive(Debug)]
+pub struct CliArgs {
+    subcommand: Option<String>,
+    values: Vec<(&'static str, Option<String>)>,
+    switches: Vec<(&'static str, bool)>,
+}
+
+impl CliArgs {
+    /// `argv` as the process got it. `values` names the bin's flags that
+    /// take a value, beside the endpoint flags; `switches` the ones that
+    /// take none. The subcommand is the first argument, when it is not a
+    /// flag. `Err` on:
+    /// - `--flag=value`, for a flag of either kind;
+    /// - a flag the bin does not take;
+    /// - a value flag without a value (it is the last argument or is
+    ///   followed by another flag), and a flag given more than once;
+    /// - any other argument. It is named by its position, not echoed.
+    pub fn parse(
+        argv: &[String],
+        values: &[&'static str],
+        switches: &[&'static str],
+    ) -> anyhow::Result<Self> {
+        let mut cli = Self {
+            subcommand: None,
+            values: ENDPOINT_FLAGS
+                .iter()
+                .chain(values)
+                .map(|name| (*name, None))
+                .collect(),
+            switches: switches.iter().map(|name| (*name, false)).collect(),
         };
-        Ok(Self {
-            rpc_url: value("--rpc-url")?,
-            ws_url: value("--ws-url")?,
-            api_key_path: value("--api-key-file")?.map(PathBuf::from),
-        })
+        let mut args = argv.iter().enumerate().skip(1);
+        while let Some((at, arg)) = args.next() {
+            if !arg.starts_with("--") {
+                anyhow::ensure!(
+                    at == 1,
+                    "argument {at} is neither the subcommand, a flag nor a flag's value"
+                );
+                cli.subcommand = Some(arg.clone());
+                continue;
+            }
+            let (name, joined) = match arg.split_once('=') {
+                Some((name, _)) => (name, true),
+                None => (arg.as_str(), false),
+            };
+            if let Some((_, given)) = cli.switches.iter_mut().find(|(n, _)| *n == name) {
+                anyhow::ensure!(!joined, "{name} takes no value");
+                anyhow::ensure!(!*given, "{name} is given more than once");
+                *given = true;
+            } else if let Some((_, value)) = cli.values.iter_mut().find(|(n, _)| *n == name) {
+                anyhow::ensure!(!joined, "{name}=<value> is not read: write {name} <value>");
+                anyhow::ensure!(value.is_none(), "{name} is given more than once");
+                match args.next() {
+                    Some((_, v)) if !v.starts_with("--") => *value = Some(v.clone()),
+                    _ => anyhow::bail!("{name} needs a value"),
+                }
+            } else {
+                anyhow::bail!("{name} is not a flag of this tool");
+            }
+        }
+        Ok(cli)
+    }
+
+    #[must_use]
+    pub fn subcommand(&self) -> Option<&str> {
+        self.subcommand.as_deref()
+    }
+
+    /// The value of `flag`, when it was given. Panics on a flag `parse` was
+    /// not told of: it would read as absent on every command line.
+    #[must_use]
+    pub fn value(&self, flag: &str) -> Option<&str> {
+        let (_, value) = self
+            .values
+            .iter()
+            .find(|(name, _)| *name == flag)
+            .unwrap_or_else(|| panic!("{flag} is not declared a value flag"));
+        value.as_deref()
+    }
+
+    pub fn required(&self, flag: &str) -> anyhow::Result<&str> {
+        self.value(flag)
+            .ok_or_else(|| anyhow::anyhow!("missing required {flag} <value>"))
+    }
+
+    /// Whether the switch `flag` was given. Panics as `value` does.
+    #[must_use]
+    pub fn switch(&self, flag: &str) -> bool {
+        self.switches
+            .iter()
+            .find(|(name, _)| *name == flag)
+            .unwrap_or_else(|| panic!("{flag} is not declared a switch"))
+            .1
+    }
+
+    #[must_use]
+    pub fn endpoint(&self) -> EndpointArgs {
+        EndpointArgs {
+            rpc_url: self.value("--rpc-url").map(str::to_string),
+            ws_url: self.value("--ws-url").map(str::to_string),
+            api_key_path: self.value("--api-key-file").map(PathBuf::from),
+        }
     }
 }
 
@@ -81,21 +162,36 @@ fn load_api_key(key_path: Option<&PathBuf>) -> anyhow::Result<Option<ApiKey>> {
     key_path.map(|path| ApiKey::load(path)).transpose()
 }
 
-/// `<host>[:<port>] (api key)` or `(no api key)`. The host only: a URL's
-/// user, path and query may hold a credential.
-fn describe_endpoint(url: &str, keyed: bool) -> String {
-    let host = url.parse::<Uri>().ok().and_then(|uri| {
-        let host = uri.host()?.to_string();
-        Some(
-            uri.port_u16()
-                .map_or(host.clone(), |port| format!("{host}:{port}")),
-        )
+const HTTP_SCHEMES: [&str; 2] = ["http", "https"];
+const WS_SCHEMES: [&str; 2] = ["ws", "wss"];
+
+/// `<host>[:<port>]` of `url`, an absolute URL of one of `schemes`: the
+/// host only, since a URL's user, path and query may hold a credential.
+/// `Err` for any other value, naming `field` and nothing of the value: a
+/// key given where the URL goes parses as a host name, and the HTTP
+/// client's error for a URL it cannot use holds the URL.
+fn endpoint_host(field: &str, url: &str, schemes: [&str; 2]) -> anyhow::Result<String> {
+    let uri = url.parse::<Uri>().ok().filter(|uri| {
+        uri.scheme_str()
+            .is_some_and(|scheme| schemes.iter().any(|s| scheme.eq_ignore_ascii_case(s)))
     });
-    format!(
-        "{} ({})",
-        host.as_deref().unwrap_or("<a url without a host>"),
-        if keyed { "api key" } else { "no api key" }
-    )
+    match uri
+        .as_ref()
+        .and_then(|uri| Some((uri.host()?, uri.port_u16())))
+    {
+        Some((host, Some(port))) => Ok(format!("{host}:{port}")),
+        Some((host, None)) => Ok(host.to_string()),
+        None => anyhow::bail!(
+            "{field} is not an absolute {} or {} URL",
+            schemes[0],
+            schemes[1]
+        ),
+    }
+}
+
+/// `<host> (api key)` or `<host> (no api key)`.
+fn describe_endpoint(host: &str, keyed: bool) -> String {
+    format!("{host} ({})", if keyed { "api key" } else { "no api key" })
 }
 
 #[derive(Clone, Debug)]
@@ -157,18 +253,23 @@ impl DeriverseDataClientConfig {
     /// Where this config points, for an operator to read: `rpc <host> (api
     /// key), ws <host> (no api key)`. `Err` as the client builders are.
     pub fn endpoints(&self) -> anyhow::Result<String> {
+        let rpc = endpoint_host("rpc_url", &self.effective_rpc_url(), HTTP_SCHEMES)?;
+        let ws = endpoint_host("ws_url", &self.effective_ws_url(), WS_SCHEMES)?;
         Ok(format!(
             "rpc {}, ws {}",
-            describe_endpoint(&self.effective_rpc_url(), self.rpc_key_path()?.is_some()),
-            describe_endpoint(&self.effective_ws_url(), self.ws_key_path()?.is_some()),
+            describe_endpoint(&rpc, self.rpc_key_path()?.is_some()),
+            describe_endpoint(&ws, self.ws_key_path()?.is_some()),
         ))
     }
 
     /// The HTTP client of this config's endpoint, authenticated by the key
-    /// of `api_key_path` when `rpc_url` is set.
+    /// of `api_key_path` when `rpc_url` is set. `Err` when `rpc_url` is not
+    /// an absolute `http` or `https` URL.
     pub fn rpc_client(&self) -> anyhow::Result<DeriverseRpcClient> {
+        let url = self.effective_rpc_url();
+        endpoint_host("rpc_url", &url, HTTP_SCHEMES)?;
         DeriverseRpcClient::new(
-            self.effective_rpc_url(),
+            url,
             self.effective_program_id(),
             self.commitment,
             self.http_timeout_secs,
@@ -177,10 +278,13 @@ impl DeriverseDataClientConfig {
     }
 
     /// The websocket client of this config's endpoint, authenticated by the
-    /// key of `api_key_path` when `ws_url` is set.
+    /// key of `api_key_path` when `ws_url` is set. `Err` when `ws_url` is
+    /// not an absolute `ws` or `wss` URL.
     pub fn subscription_client(&self) -> anyhow::Result<DeriverseRpcSubscriptionClient> {
+        let url = self.effective_ws_url();
+        endpoint_host("ws_url", &url, WS_SCHEMES)?;
         Ok(DeriverseRpcSubscriptionClient::new(
-            self.effective_ws_url(),
+            url,
             self.commitment,
             load_api_key(self.ws_key_path()?)?,
         ))
@@ -268,25 +372,29 @@ impl DeriverseExecClientConfig {
     /// Where this config points, for an operator to read: `rpc <host> (api
     /// key)`. `Err` as `rpc_client` is for the key.
     pub fn endpoints(&self) -> anyhow::Result<String> {
+        let rpc = endpoint_host("rpc_url", &self.effective_rpc_url(), HTTP_SCHEMES)?;
         Ok(format!(
             "rpc {}",
-            describe_endpoint(&self.effective_rpc_url(), self.rpc_key_path()?.is_some()),
+            describe_endpoint(&rpc, self.rpc_key_path()?.is_some()),
         ))
     }
 
     /// The HTTP client of this config's endpoint, authenticated by the key
-    /// of `api_key_path` when `rpc_url` is set. `Err` at
-    /// `Commitment::Processed`: the expiry proof (spec Invariant 5) reads
-    /// the block height at this commitment and holds on a finalized bank,
-    /// and the node refuses `getTransaction` below `confirmed`.
+    /// of `api_key_path` when `rpc_url` is set. `Err` when `rpc_url` is not
+    /// an absolute `http` or `https` URL, and at `Commitment::Processed`:
+    /// the expiry proof (spec Invariant 5) reads the block height at this
+    /// commitment and holds on a finalized bank, and the node refuses
+    /// `getTransaction` below `confirmed`.
     pub fn rpc_client(&self) -> anyhow::Result<DeriverseRpcClient> {
         anyhow::ensure!(
             self.commitment != Commitment::Processed,
             "DeriverseExecClientConfig.commitment is processed: execution reads at confirmed \
              or finalized"
         );
+        let url = self.effective_rpc_url();
+        endpoint_host("rpc_url", &url, HTTP_SCHEMES)?;
         DeriverseRpcClient::new(
-            self.effective_rpc_url(),
+            url,
             self.effective_program_id(),
             self.commitment,
             self.http_timeout_secs,
@@ -327,13 +435,99 @@ impl DeriverseExecClientConfig {
 mod tests {
     use super::*;
 
-    fn argv(args: &[&str]) -> Vec<String> {
-        args.iter().map(ToString::to_string).collect()
+    /// The command line of a bin that takes `--minutes <n>`, `--offset-pct
+    /// <pct>` and the switch `--ioc`.
+    fn cli(args: &[&str]) -> anyhow::Result<CliArgs> {
+        let argv: Vec<String> = args.iter().map(ToString::to_string).collect();
+        CliArgs::parse(&argv, &["--minutes", "--offset-pct"], &["--ioc"])
+    }
+
+    #[test]
+    fn a_command_line_is_a_subcommand_then_flags_and_switches() {
+        let line = cli(&[
+            "drv-probe",
+            "soak",
+            "--minutes",
+            "2",
+            "--ioc",
+            "--offset-pct",
+            "-5",
+        ])
+        .expect("parses");
+        assert_eq!(line.subcommand(), Some("soak"));
+        assert_eq!(line.value("--minutes"), Some("2"));
+        assert_eq!(line.required("--offset-pct").expect("given"), "-5");
+        assert!(line.switch("--ioc"));
+
+        let bare = cli(&["drv-probe", "--minutes", "2"]).expect("parses");
+        assert_eq!(bare.subcommand(), None);
+        assert_eq!(bare.value("--offset-pct"), None);
+        assert!(!bare.switch("--ioc"));
+        let err = bare.required("--offset-pct").expect_err("absent");
+        assert_eq!(err.to_string(), "missing required --offset-pct <value>");
+    }
+
+    /// Each of these was read as nothing, and the run went on with a
+    /// default: `--instr=1` sent an order to instrument 0, `--ioc=1` left
+    /// one resting.
+    #[test]
+    fn an_argument_that_would_not_be_read_is_an_error() {
+        for (args, says) in [
+            (
+                &["drv", "soak", "--minutes=2"][..],
+                "--minutes=<value> is not read: write --minutes <value>",
+            ),
+            (&["drv", "soak", "--ioc=1"], "--ioc takes no value"),
+            (
+                &["drv", "soak", "--minute", "2"],
+                "--minute is not a flag of this tool",
+            ),
+            (
+                &["drv", "soak", "--iok=sk-SECRET"],
+                "--iok is not a flag of this tool",
+            ),
+            (&["drv", "soak", "--minutes"], "--minutes needs a value"),
+            (
+                &["drv", "soak", "--minutes", "--ioc"],
+                "--minutes needs a value",
+            ),
+            (
+                &["drv", "soak", "--minutes", "2", "--minutes", "3"],
+                "--minutes is given more than once",
+            ),
+            (
+                &["drv", "soak", "--ioc", "--ioc"],
+                "--ioc is given more than once",
+            ),
+            (
+                &["drv", "soak", "--ioc", "sk-SECRET"],
+                "argument 3 is neither the subcommand, a flag nor a flag's value",
+            ),
+            (
+                &["drv", "--ioc", "soak"],
+                "argument 2 is neither the subcommand, a flag nor a flag's value",
+            ),
+        ] {
+            let err = cli(args).expect_err("refused").to_string();
+            assert_eq!(err, says, "{args:?}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "--qty is not declared a value flag")]
+    fn reading_a_value_flag_the_bin_did_not_declare_panics() {
+        let _ = cli(&["drv"]).expect("parses").value("--qty");
+    }
+
+    #[test]
+    #[should_panic(expected = "--flatten is not declared a switch")]
+    fn reading_a_switch_the_bin_did_not_declare_panics() {
+        let _ = cli(&["drv"]).expect("parses").switch("--flatten");
     }
 
     #[test]
     fn endpoint_flags_override_both_configs() {
-        let args = EndpointArgs::parse(&argv(&[
+        let args = cli(&[
             "drv-probe",
             "soak",
             "--rpc-url",
@@ -344,8 +538,9 @@ mod tests {
             "wss://rpc.example",
             "--api-key-file",
             "/secrets/provider-key",
-        ]))
-        .expect("flags");
+        ])
+        .expect("flags")
+        .endpoint();
         let data = DeriverseDataClientConfig::default().with_endpoint(&args);
         let exec = DeriverseExecClientConfig::default().with_endpoint(&args);
         for (rpc, ws, key) in [
@@ -368,7 +563,7 @@ mod tests {
 
     #[test]
     fn absent_endpoint_flags_leave_the_config() {
-        let args = EndpointArgs::parse(&argv(&["drv-probe", "version"])).expect("flags");
+        let args = cli(&["drv-probe", "version"]).expect("flags").endpoint();
         assert_eq!(args, EndpointArgs::default());
         let data = DeriverseDataClientConfig::default().with_endpoint(&args);
         assert_eq!(data.effective_rpc_url(), DEFAULT_RPC_HTTP_URL);
@@ -379,18 +574,16 @@ mod tests {
     #[test]
     fn an_endpoint_flag_without_a_value_is_an_error() {
         for args in [
-            argv(&["drv-probe", "version", "--api-key-file"]),
-            argv(&[
+            &["drv-probe", "version", "--api-key-file"][..],
+            &[
                 "drv-probe",
                 "version",
                 "--rpc-url",
                 "--ws-url",
                 "wss://rpc.example",
-            ]),
+            ],
         ] {
-            let err = EndpointArgs::parse(&args)
-                .expect_err("missing value")
-                .to_string();
+            let err = cli(args).expect_err("missing value").to_string();
             assert!(err.ends_with("needs a value"), "{err}");
         }
     }
@@ -433,30 +626,30 @@ mod tests {
     fn an_endpoint_flag_joined_to_its_value_or_repeated_is_an_error() {
         for (args, says) in [
             (
-                argv(&["drv-probe", "version", "--rpc-url=https://rpc.example"]),
+                &["drv-probe", "version", "--rpc-url=https://rpc.example"][..],
                 "--rpc-url=",
             ),
             (
-                argv(&["drv-probe", "soak", "--ws-url=wss://rpc.example"]),
+                &["drv-probe", "soak", "--ws-url=wss://rpc.example"],
                 "--ws-url=",
             ),
             (
-                argv(&["drv-probe", "soak", "--api-key-file=/secrets/k"]),
+                &["drv-probe", "soak", "--api-key-file=/secrets/k"],
                 "--api-key-file=",
             ),
             (
-                argv(&[
+                &[
                     "drv-probe",
                     "version",
                     "--rpc-url",
                     "https://a.example",
                     "--rpc-url",
                     "https://b.example",
-                ]),
+                ],
                 "--rpc-url is given more than once",
             ),
         ] {
-            let err = EndpointArgs::parse(&args).expect_err("refused").to_string();
+            let err = cli(args).expect_err("refused").to_string();
             assert!(err.contains(says), "{args:?}: {err}");
         }
     }
@@ -566,19 +759,71 @@ mod tests {
             feed_only.endpoints().expect("exec, feed only"),
             "rpc rpc-mainnet.deriverse.io (no api key)"
         );
-        let hostless = DeriverseExecClientConfig {
-            rpc_url: Some("not a url SECRET".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(
-            hostless.endpoints().expect("hostless"),
-            "rpc <a url without a host> (no api key)"
-        );
         let nowhere = DeriverseDataClientConfig {
             api_key_path: unreadable_key(),
             ..Default::default()
         };
         assert!(nowhere.endpoints().is_err());
+    }
+
+    /// A key given where the URL goes parses as a host name, and the HTTP
+    /// client's error for a URL it cannot use holds the URL
+    /// (`builder error for url (apikey:SECRET123)`). Such a value builds no
+    /// transport, and the error names its field alone.
+    #[test]
+    fn a_value_that_is_not_an_absolute_url_is_refused_and_never_shown() {
+        for value in [
+            "sk_live_abc123",
+            "apikey:SECRET123",
+            "sk-live.abc123:8899",
+            "/v1/sk_live_abc123",
+            "foo://SECRET123",
+            "https://",
+            "not a url SECRET",
+        ] {
+            let reads = DeriverseDataClientConfig {
+                rpc_url: Some(value.to_string()),
+                ..Default::default()
+            };
+            let feed = DeriverseDataClientConfig {
+                ws_url: Some(value.to_string()),
+                ..Default::default()
+            };
+            let exec = DeriverseExecClientConfig {
+                rpc_url: Some(value.to_string()),
+                ..Default::default()
+            };
+            for (field, refused) in [
+                ("rpc_url", reads.endpoints().map(|_| ())),
+                ("rpc_url", reads.rpc_client().map(|_| ())),
+                ("ws_url", feed.endpoints().map(|_| ())),
+                ("ws_url", feed.subscription_client().map(|_| ())),
+                ("rpc_url", exec.endpoints().map(|_| ())),
+                ("rpc_url", exec.rpc_client().map(|_| ())),
+            ] {
+                let err = refused
+                    .expect_err("a transport on a value that is not a URL")
+                    .to_string();
+                assert!(err.starts_with(field), "{value}: {err}");
+                assert!(!err.contains(value), "{value}: {err}");
+            }
+        }
+        // Each transport takes its own schemes.
+        let crossed = DeriverseDataClientConfig {
+            rpc_url: Some("wss://rpc.example".to_string()),
+            ws_url: Some("https://rpc.example".to_string()),
+            ..Default::default()
+        };
+        assert!(crossed.rpc_client().is_err());
+        assert!(crossed.subscription_client().is_err());
+        let upper = DeriverseDataClientConfig {
+            rpc_url: Some("HTTPS://rpc.example:8899".to_string()),
+            ..Default::default()
+        };
+        assert!(upper
+            .endpoints()
+            .expect("an upper-case scheme")
+            .starts_with("rpc rpc.example:8899 "));
     }
 
     #[test]

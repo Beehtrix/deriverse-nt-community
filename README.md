@@ -223,7 +223,12 @@ sends it as `x-api-key` on every HTTP request and websocket handshake to an
 endpoint you set, and never to a default one. With `rpc_url` set and `ws_url`
 left out, reads and orders go to your provider with the key, and the feed runs
 on Deriverse's endpoint without it. `api_key_path` with neither URL set is an
-error, and so is a key file that holds a wallet keypair.
+error, and so is a key file that holds a wallet keypair. A URL that does hold a
+credential is not protected: the HTTP client writes the whole URL into every
+transport error (a tool's error output, the adapter's log) and, at `trace`
+level, into its log line for each request. A value that is not a URL at all
+(`rpc_url` takes `http` or `https`, `ws_url` takes `ws` or `wss`, each with a
+host) is refused when the client is built, and the error does not repeat it.
 
 Like the wallet key, the API key's value never appears in an error, in `Debug`
 output or in a log line this crate writes; only the path does. Two limits sit
@@ -231,7 +236,9 @@ in the libraries underneath:
 
 - At `trace` level the websocket library logs each handshake request whole,
   the key header included. Keep `tungstenite::handshake::client` at `debug` or
-  above in your logger. `drv-probe` does.
+  above in your logger. `drv-probe` does. The HTTP side has no such line:
+  measured at `trace` with `drv-probe version`, two keyed reads over HTTP/1.1
+  and two over HTTP/2 wrote the key to the log zero times.
 - The HTTP client follows redirects and keeps the header on them: an endpoint
   that redirects to another host passes your key to that host. The endpoint
   that can do this already holds the key.
@@ -256,10 +263,12 @@ let data_config = DeriverseDataClientConfig {
 
 The bundled tools (`drv-probe`, `drv-capture`, `drv-setup`, `drv-spot-order`,
 `drv-exec-live`) take the same three settings as flags: `--rpc-url <url>`,
-`--ws-url <url>` and `--api-key-file <path>`, each with a space before its
-value. `--flag=value` and a flag given twice are refused. Every tool's first
-line of output names the endpoints it resolved, hosts only, and whether the
-key goes to each:
+`--ws-url <url>` and `--api-key-file <path>`. Every flag of every tool is
+written with a space before its value. A tool refuses the whole command line,
+before it connects or writes a file, when it holds `--flag=value`, a flag the
+tool does not take, a flag without its value, a flag given twice, or any other
+argument after the subcommand. Every tool's first line of output names the
+endpoints it resolved, hosts only, and whether the key goes to each:
 
 ```
 endpoints: rpc my-private-rpc.example.com (api key), ws rpc-mainnet.deriverse.io (no api key)

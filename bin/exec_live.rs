@@ -63,7 +63,7 @@ use nautilus_model::instruments::{Instrument, InstrumentAny};
 use nautilus_model::orders::{Order, OrderAny};
 
 use nautilus_deriverse::common::consts::{DF, INSTR_SNAPSHOT_LEN, PRICE_PRECISION};
-use nautilus_deriverse::config::{DeriverseExecClientConfig, EndpointArgs};
+use nautilus_deriverse::config::{CliArgs, DeriverseExecClientConfig};
 use nautilus_deriverse::data::instrument_from_meta;
 use nautilus_deriverse::decode::client::client_spot_token_balance;
 use nautilus_deriverse::decode::instr::decode_instr_account;
@@ -1079,23 +1079,20 @@ struct Args {
 
 const USAGE: &str = "drv-exec-live <gate0|ioc-nomatch|ioc-fill|sell-back> --keypair <path> --out <file.jsonl> [--qty <q>]";
 
-fn parse_args(argv: &[String]) -> anyhow::Result<Args> {
-    let value = |name: &str| {
-        argv.iter()
-            .position(|a| a == name)
-            .and_then(|i| argv.get(i + 1))
-            .cloned()
-    };
-    let cmd = match argv.get(1).map(String::as_str) {
+fn parse_args(cli: &CliArgs) -> anyhow::Result<Args> {
+    let cmd = match cli.subcommand() {
         Some("gate0") => Cmd::Gate0,
         Some("ioc-nomatch") => Cmd::IocNomatch,
         Some("ioc-fill") => Cmd::IocFill,
         Some("sell-back") => Cmd::SellBack,
         _ => anyhow::bail!("usage: {USAGE}"),
     };
-    let keypair = value("--keypair").context("--keypair <path>")?.into();
-    let out = value("--out").context("--out <file.jsonl>")?.into();
-    let qty = match (cmd, value("--qty").map(|q| q.parse::<f64>()).transpose()?) {
+    let keypair = cli.value("--keypair").context("--keypair <path>")?.into();
+    let out = cli.value("--out").context("--out <file.jsonl>")?.into();
+    let qty = match (
+        cmd,
+        cli.value("--qty").map(|q| q.parse::<f64>()).transpose()?,
+    ) {
         (Cmd::SellBack, Some(q)) => {
             anyhow::ensure!(
                 (LIVE_QTY..=SELL_BACK_MAX_QTY).contains(&q),
@@ -1116,13 +1113,17 @@ fn parse_args(argv: &[String]) -> anyhow::Result<Args> {
 }
 
 async fn run() -> anyhow::Result<bool> {
-    let argv = std::env::args().collect::<Vec<_>>();
-    let args = parse_args(&argv)?;
+    let cli = CliArgs::parse(
+        &std::env::args().collect::<Vec<_>>(),
+        &["--keypair", "--out", "--qty"],
+        &[],
+    )?;
+    let args = parse_args(&cli)?;
     let cfg = DeriverseExecClientConfig {
         keypair_path: Some(args.keypair.clone()),
         ..Default::default()
     }
-    .with_endpoint(&EndpointArgs::parse(&argv)?);
+    .with_endpoint(&cli.endpoint());
     let endpoints = cfg.endpoints()?;
     eprintln!("endpoints: {endpoints}");
     let venue = Venue::open(&cfg).await?;

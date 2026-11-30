@@ -192,6 +192,7 @@ impl DeriverseRpcSubscriptionClient {
                 }
                 log::warn!("deriverse ws: reconnecting in {} ms", delay.as_millis());
                 tokio::select! {
+                    biased;
                     () = cancel.cancelled() => break,
                     () = tokio::time::sleep(delay) => {}
                 }
@@ -290,6 +291,7 @@ async fn run_session(
     let mut staleness = tokio::time::interval(Duration::from_secs(5));
     loop {
         tokio::select! {
+            biased;
             () = cancel.cancelled() => {
                 let _ = socket.close(None).await;
                 return SessionEnd::Cancelled;
