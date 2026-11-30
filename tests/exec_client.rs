@@ -85,9 +85,9 @@ use drv_models::state::types::{AssetRecord, AssetType, CappedI64};
 use common::{
     account_id, blockhash, capture_logs, captured_logs, client_primary_bytes, confirmed_status,
     drain, eventually, fixture_logs, instr0_pubkey, instr_snapshot_with_tob, program_data_lines,
-    sent_new_spot_order, signing_key, spot_client_infos_bytes, test_client, token_state_bytes,
-    trader_id, tx_signature, Method, ScriptedRpc, SendScript, Seq, BLOCKHASH_LVBH, SLOT_A, TX_SLOT,
-    USDC_TOKEN_ID, WSOL_TOKEN_ID,
+    sent_blockhash, sent_new_spot_order, signing_key, spot_client_infos_bytes, test_client,
+    token_state_bytes, trader_id, tx_signature, Method, ScriptedRpc, SendScript, Seq,
+    BLOCKHASH_LVBH, SLOT_A, TX_SLOT, USDC_TOKEN_ID, WSOL_TOKEN_ID,
 };
 
 fn program_id() -> Pubkey {
@@ -1694,7 +1694,7 @@ async fn identical_order_after_done_is_submit_error_nothing_sent() {
     );
     let signature = tx_signature(&rpc.sent()[0]);
 
-    // Inside the first's blockhash window: the same signed bytes.
+    // The node serves the same blockhash: the same signed bytes.
     let second = ioc_buy("O-AGAIN", spot, qty());
     submit(&client, &cache, &second);
     let events = settled(&client, &mut rx).await;
@@ -1715,6 +1715,38 @@ async fn identical_order_after_done_is_submit_error_nothing_sent() {
     let after = settled(&client, &mut rx).await;
     assert!(after.is_empty(), "{after:?}");
     assert_eq!(rpc.status_calls(&signature), polls);
+}
+
+/// Every order is signed against a blockhash read for it. The node here is
+/// 120 blocks further on at the second order: the first order's blockhash
+/// would have 30 blocks left of its 150.
+#[tokio::test]
+async fn each_order_is_signed_against_a_blockhash_read_for_it() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let later = bs58::encode([0x6b_u8; 32]).into_string();
+    rpc.set_blockhashes(Seq::of([
+        (blockhash(), BLOCKHASH_LVBH),
+        (later.clone(), BLOCKHASH_LVBH + 120),
+    ]));
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    submit(&client, &cache, &ioc_buy("O-ONE", spot, qty()));
+    settled(&client, &mut rx).await;
+    submit(
+        &client,
+        &cache,
+        &ioc_buy("O-TWO", spot, Quantity::from("0.200000000")),
+    );
+    settled(&client, &mut rx).await;
+
+    let sent = rpc.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent_blockhash(&sent[0]), blockhash());
+    assert_eq!(
+        sent_blockhash(&sent[1]),
+        later,
+        "O-TWO is signed against the blockhash read for O-ONE"
+    );
 }
 
 #[tokio::test]

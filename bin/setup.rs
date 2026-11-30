@@ -28,7 +28,7 @@ use nautilus_deriverse::rpc::{DeriverseRpcClient, SolanaRpc};
 use nautilus_deriverse::tx::accounts::{associated_token_address, resolve_directory, VenueContext};
 use nautilus_deriverse::tx::build::{DepositArgs, TxBuilder};
 use nautilus_deriverse::tx::keys::{load_signing_key, signer_pubkey};
-use nautilus_deriverse::tx::send::{BlockhashCache, SubmitOutcome, TxSender};
+use nautilus_deriverse::tx::send::{SubmitOutcome, TxSender};
 
 fn arg(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
@@ -180,8 +180,7 @@ async fn main() -> anyhow::Result<()> {
                 lut_slot,
                 custom_id: 0,
             })?;
-            let blockhash_cache = BlockhashCache::new(Arc::clone(&rpc), cfg.blockhash_refresh_secs);
-            let (blockhash, lvbh) = blockhash_cache.get().await?;
+            let (blockhash, lvbh) = rpc.get_latest_blockhash().await?;
             // First deposit touches no instrument accounts ⇒ no LUTs needed.
             let tx = builder.build_signed_tx(&[ix], &key, &blockhash, &[])?;
             println!(
