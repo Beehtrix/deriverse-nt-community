@@ -5,14 +5,15 @@
 //! 1. Per-instrument `last_slot` strictly monotone — `slot ≤ last_slot`
 //!    drops the notification, no emit. `ts_event` = wall-clock receive time
 //!    (NT QuoteTick carries no slot field); slot never enters the tick.
-//! 2. Staleness alarm: instrument lag vs the slotSubscribe heartbeat beyond
-//!    `staleness_threshold_slots` marks the feed degraded LOUDLY. The
-//!    execution client's MARKET bound (spec §1.4 `P_mkt`) does not read
-//!    this handle: it takes its own `get_account_info` of the instrument
-//!    account per submit.
-//! 3. WS is a latency hint, never truth: a periodic REST reconcile
-//!    (`get_account_info`, dataSlice (0, 2344)) runs every
-//!    `reconcile_interval_secs`; on divergence the REST read WINS (its
+//! 2. Degraded flag, LOUD: the slotSubscribe heartbeat is silent, or the
+//!    socket is not serving the subscription (interval reads contradict
+//!    it and it notifies nothing between them). The execution client's MARKET
+//!    bound (spec §1.4 `P_mkt`) does not read this handle: it takes its own
+//!    `get_account_info` of the instrument account per submit.
+//! 3. WS is a latency hint, never truth. A subscription's first quote is a
+//!    REST read (`get_account_info`, dataSlice (0, 2344)) made as its
+//!    drain starts; a REST reconcile reads every subscription each
+//!    `reconcile_interval_secs`, and on divergence the REST read WINS (its
 //!    quote is emitted) and the divergence is counted.
 
 use std::collections::HashMap;
@@ -28,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 use nautilus_common::clients::{execute_instrument_subscriptions, DataClient};
 use nautilus_common::live::runner::get_data_event_sender;
 use nautilus_common::live::runtime::get_runtime;
+use nautilus_common::live::sender::EventSender;
 use nautilus_common::messages::data::{
     DataResponse, InstrumentResponse, InstrumentsResponse, RequestInstrument, RequestInstruments,
     SubscribeQuotes,
@@ -49,6 +51,13 @@ use crate::rpc::ws::{AccountNotification, DeriverseRpcSubscriptionClient};
 use crate::rpc::SolanaRpc;
 use crate::tx::accounts::{resolve_directory, InstrMeta, VenueDirectory};
 
+/// The ceiling of mainnet's mean time per block (spec §4).
+const SLOT_TIME_MAX: Duration = Duration::from_millis(600);
+/// The interval reads that contradict the socket, with no notification
+/// since the first, before it is reported as not serving the subscription
+/// (spec §4). One may be a read that raced a notification in flight.
+const UNSERVED_AFTER: u32 = 2;
+
 // ── FeedFreshness ──────────────────────────────────────────────────────────
 
 #[derive(Default)]
@@ -57,6 +66,7 @@ struct FreshnessInner {
     per_instrument: RwLock<HashMap<InstrumentId, u64>>,
     degraded: RwLock<HashMap<InstrumentId, bool>>,
     last_tob: RwLock<HashMap<InstrumentId, (i64, i64)>>,
+    contradictions: RwLock<HashMap<InstrumentId, u32>>,
     quotes_emitted: AtomicU64,
     drops_stale: AtomicU64,
     reconcile_agreements: AtomicU64,
@@ -68,7 +78,7 @@ struct FreshnessInner {
 /// pattern): the data client is this handle's only writer and reader. The
 /// execution client's MARKET bound (spec §1.4 `P_mkt`) reads the
 /// instrument account directly on each submit, never this handle.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct FeedFreshness {
     inner: Arc<FreshnessInner>,
 }
@@ -83,13 +93,19 @@ impl std::fmt::Debug for FeedFreshness {
 }
 
 impl FeedFreshness {
-    #[must_use]
-    pub fn new(staleness_threshold_slots: u64) -> Self {
-        let s = Self::default();
-        s.inner
-            .staleness_threshold_slots
-            .store(staleness_threshold_slots, Ordering::Relaxed);
-        s
+    /// `Err` for a threshold of 0: a heartbeat is silent after that many
+    /// slots, so every subscription would be degraded.
+    pub fn new(staleness_threshold_slots: u64) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            staleness_threshold_slots > 0,
+            "staleness_threshold_slots is 0"
+        );
+        Ok(Self {
+            inner: Arc::new(FreshnessInner {
+                staleness_threshold_slots: AtomicU64::new(staleness_threshold_slots),
+                ..FreshnessInner::default()
+            }),
+        })
     }
 
     /// Strictly-monotone advance; `false` ⇒ stale notification ⇒ caller
@@ -167,6 +183,55 @@ impl FeedFreshness {
             .expect("freshness lock")
             .get(id)
             .copied()
+    }
+
+    /// An interval read of a slot newer than `last_slot` diverged from the
+    /// last quote of `id`: the socket had not shown it.
+    pub fn contradict(&self, id: InstrumentId) {
+        let mut map = self.inner.contradictions.write().expect("freshness lock");
+        let count = map.entry(id).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    /// The socket delivered a notification for `id`, or a new session's
+    /// socket takes the subscription over.
+    pub fn clear_contradictions(&self, id: &InstrumentId) {
+        self.inner
+            .contradictions
+            .write()
+            .expect("freshness lock")
+            .remove(id);
+    }
+
+    /// Whether the socket is not serving `id` (Invariant 2):
+    /// [`UNSERVED_AFTER`] interval reads contradicted it, with no
+    /// notification delivered since the first.
+    #[must_use]
+    pub fn is_unserved(&self, id: &InstrumentId) -> bool {
+        self.inner
+            .contradictions
+            .read()
+            .expect("freshness lock")
+            .get(id)
+            .is_some_and(|count| *count >= UNSERVED_AFTER)
+    }
+
+    /// Forget every per-instrument value. The heartbeat and the counters
+    /// stay.
+    pub fn forget_instruments(&self) {
+        let inner = &self.inner;
+        inner
+            .per_instrument
+            .write()
+            .expect("freshness lock")
+            .clear();
+        inner.degraded.write().expect("freshness lock").clear();
+        inner.last_tob.write().expect("freshness lock").clear();
+        inner
+            .contradictions
+            .write()
+            .expect("freshness lock")
+            .clear();
     }
 
     pub fn count_quote(&self) {
@@ -294,7 +359,7 @@ impl DeriverseDataClient {
     pub fn new(client_id: ClientId, config: DeriverseDataClientConfig) -> anyhow::Result<Self> {
         let rpc: Arc<dyn SolanaRpc> = Arc::new(config.rpc_client()?);
         let ws = Arc::new(config.subscription_client()?);
-        let freshness = FeedFreshness::new(config.staleness_threshold_slots);
+        let freshness = FeedFreshness::new(config.staleness_threshold_slots)?;
         Ok(Self {
             client_id,
             config,
@@ -334,7 +399,16 @@ impl DeriverseDataClient {
     }
 
     /// One instrument's quote subscription: its drain, on its directory row.
+    /// A subscription already held keeps its one drain.
     fn subscribe_one(&self, id: InstrumentId) -> anyhow::Result<()> {
+        if self
+            .subscriptions
+            .read()
+            .expect("subs lock")
+            .contains_key(&id)
+        {
+            return Ok(());
+        }
         let meta = {
             let dir = self.directory.read().expect("directory lock");
             let dir = dir.as_ref().ok_or_else(|| {
@@ -354,7 +428,10 @@ impl DeriverseDataClient {
             .write()
             .expect("subs lock")
             .insert(id, meta.clone());
-        self.spawn_quote_drain(id, meta);
+        // Made outside a session, it is held: `connect` starts its drain.
+        if self.is_connected() {
+            self.spawn_quote_drain(id, meta);
+        }
         log::debug!("Subscribed quotes: {id}");
         Ok(())
     }
@@ -387,9 +464,30 @@ impl DeriverseDataClient {
     }
 
     /// Subscribe `meta`'s instrument account on this session's socket and
-    /// turn its notifications into quotes of `id`.
+    /// turn its notifications into quotes of `id`. The account is read once
+    /// for the subscription's first quote (Invariant 3: a notification comes
+    /// on a change only), in a task of its own: the read does not hold the
+    /// notifications back.
     fn spawn_quote_drain(&self, id: InstrumentId, meta: InstrMeta) {
         let rx = self.ws.account_subscribe(meta.account.to_string());
+        let rpc = Arc::clone(&self.rpc);
+        let freshness = self.freshness.clone();
+        let instruments = Arc::clone(&self.instruments);
+        let cancel = self.cancel.clone();
+        let clock = self.clock;
+        let expected_version = self.expected_version();
+        let sender = get_data_event_sender();
+        let first_meta = meta.clone();
+        get_runtime().spawn(async move {
+            let meta = first_meta;
+            // Not compared with the last quote: it is the quote.
+            let first = read_snapshot(rpc.as_ref(), &cancel, id, &meta, expected_version).await;
+            if let Some(snap) = first {
+                if freshness.try_advance(id, snap.slot) {
+                    emit_read(&snap, id, &meta, &freshness, &instruments, &sender, clock);
+                }
+            }
+        });
         self.drain_quotes(id, meta, rx);
     }
 
@@ -415,6 +513,9 @@ impl DeriverseDataClient {
                     () = cancel.cancelled() => break,
                     maybe = rx.recv() => {
                         let Some(n) = maybe else { break };
+                        // The socket is serving the subscription, whatever
+                        // the slot it shows.
+                        freshness.clear_contradictions(&id);
                         // Invariant 1: strictly monotone slot, drop stale.
                         if !freshness.try_advance(id, n.slot) {
                             continue;
@@ -445,7 +546,11 @@ impl DeriverseDataClient {
         });
     }
 
-    /// Heartbeat + staleness watchdog (§3 Invariant 2).
+    /// Heartbeat + watchdog (§3 Invariant 2). A heartbeat silent for
+    /// `staleness_threshold_slots` × [`SLOT_TIME_MAX`] degrades every
+    /// subscription: the chain has advanced by the threshold or more since
+    /// the slot it last named. A subscription the socket is not serving
+    /// (`FeedFreshness::is_unserved`) is degraded alone.
     fn spawn_heartbeat_and_watchdog(&self) {
         let mut slot_rx = self.ws.slot_subscribe();
         let freshness = self.freshness.clone();
@@ -467,24 +572,36 @@ impl DeriverseDataClient {
         let cancel = self.cancel.clone();
         get_runtime().spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(2));
+            // The heartbeat slot last seen to change, and when.
+            let mut beat = (freshness.heartbeat_slot(), tokio::time::Instant::now());
             loop {
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => break,
                     _ = tick.tick() => {
                         let hb = freshness.heartbeat_slot();
-                        if hb == 0 { continue; }
+                        if hb != beat.0 {
+                            beat = (hb, tokio::time::Instant::now());
+                        }
+                        let threshold = freshness.staleness_threshold_slots();
+                        let silent = beat.1.elapsed()
+                            >= SLOT_TIME_MAX.saturating_mul(u32::try_from(threshold).unwrap_or(u32::MAX));
                         let ids: Vec<InstrumentId> =
                             subscriptions.read().expect("subs lock").keys().copied().collect();
                         for id in ids {
-                            let lag = freshness
-                                .last_slot(&id)
-                                .map_or(u64::MAX, |s| hb.saturating_sub(s));
-                            let degraded = lag > freshness.staleness_threshold_slots();
+                            let degraded = silent || freshness.is_unserved(&id);
                             if degraded && !freshness.is_degraded(&id) {
-                                log::error!(
-                                    "deriverse feed DEGRADED for {id}: last_slot lags heartbeat by {lag} slots"
-                                );
+                                if silent {
+                                    log::error!(
+                                        "deriverse feed DEGRADED for {id}: no slot heartbeat for {} s",
+                                        beat.1.elapsed().as_secs()
+                                    );
+                                } else {
+                                    log::error!(
+                                        "deriverse feed DEGRADED for {id}: {UNSERVED_AFTER} reads \
+                                         contradict the socket, which has notified nothing since the first"
+                                    );
+                                }
                             } else if !degraded && freshness.is_degraded(&id) {
                                 log::warn!("deriverse feed recovered for {id}");
                             }
@@ -498,18 +615,21 @@ impl DeriverseDataClient {
 
     /// REST reconcile (§3 Invariant 3): every reconcile_interval_secs fetch
     /// the snapshot region; REST wins on divergence and the event is counted.
+    /// The first pass is one interval after `connect`, where each
+    /// subscription held is read as its drain starts.
     fn spawn_reconcile(&self) {
         let rpc = Arc::clone(&self.rpc);
         let freshness = self.freshness.clone();
         let subscriptions = Arc::clone(&self.subscriptions);
         let instruments = Arc::clone(&self.instruments);
         let cancel = self.cancel.clone();
-        let interval_secs = self.config.reconcile_interval_secs.max(1);
+        let interval = Duration::from_secs(self.config.reconcile_interval_secs.max(1));
         let expected_version = self.expected_version();
         let sender = get_data_event_sender();
         let clock = self.clock;
         get_runtime().spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(interval_secs));
+            let mut tick =
+                tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
@@ -520,23 +640,11 @@ impl DeriverseDataClient {
                             .read().expect("subs lock")
                             .iter().map(|(k, v)| (*k, v.clone())).collect();
                         for (id, meta) in subs {
-                            let account = meta.account.to_string();
                             // The session's end stops the pass at its read
                             // (Invariant 18): nothing is emitted after it.
-                            let fetched = tokio::select! {
-                                biased;
-                                () = cancel.cancelled() => return,
-                                fetched = rpc.get_account_info(
-                                    &account,
-                                    Some((0, INSTR_SNAPSHOT_LEN as u64)),
-                                ) => fetched,
-                            };
-                            let Ok(Some((slot, bytes))) = fetched else {
-                                log::warn!("deriverse reconcile fetch failed for {id}");
-                                continue;
-                            };
-                            let Ok(snap) = decode_instr_account(&bytes, slot, expected_version) else {
-                                log::error!("deriverse reconcile decode failed for {id}");
+                            let Some(snap) =
+                                read_snapshot(rpc.as_ref(), &cancel, id, &meta, expected_version).await
+                            else {
                                 continue;
                             };
                             let rest_tob = match (snap.spot_bids.top(), snap.spot_asks.top()) {
@@ -544,25 +652,28 @@ impl DeriverseDataClient {
                                 _ => continue,
                             };
                             match freshness.last_tob(&id) {
+                                // The last quote may be a read's own: an
+                                // agreement says nothing about the socket.
                                 Some(ws_tob) if ws_tob == rest_tob => {
                                     freshness.count_reconcile_agreement();
                                 }
-                                _ => {
+                                last => {
                                     // REST wins: count + emit the REST-derived quote.
-                                    freshness.count_reconcile_divergence();
-                                    log::warn!(
-                                        "deriverse reconcile divergence for {id}: REST wins (slot {slot})"
-                                    );
-                                    let (pp, sp, decs) = precision_of(&instruments, &id, &meta);
-                                    if freshness.try_advance(id, slot) {
-                                        let ts = clock.get_time_ns();
-                                        if let Some(tick) =
-                                            snapshot_to_quote(&snap, id, pp, sp, decs, ts)
-                                        {
-                                            freshness.set_last_tob(id, rest_tob.0, rest_tob.1);
-                                            freshness.count_quote();
-                                            let _ = sender.send(DataEvent::Data(Data::Quote(tick)));
+                                    // With no quote yet there is nothing it
+                                    // diverges from: it is emitted as the first.
+                                    let diverges = last.is_some();
+                                    if diverges {
+                                        freshness.count_reconcile_divergence();
+                                        log::warn!(
+                                            "deriverse reconcile divergence for {id}: REST wins (slot {})",
+                                            snap.slot
+                                        );
+                                    }
+                                    if freshness.try_advance(id, snap.slot) {
+                                        if diverges {
+                                            freshness.contradict(id);
                                         }
+                                        emit_read(&snap, id, &meta, &freshness, &instruments, &sender, clock);
                                     }
                                 }
                             }
@@ -576,6 +687,61 @@ impl DeriverseDataClient {
     fn venue(&self) -> Venue {
         *DERIVERSE_VENUE
     }
+}
+
+/// One REST read of `id`'s snapshot region, decoded. `None` when the
+/// session ended before the answer (Invariant 18), and when the read or its
+/// decode failed, which is logged.
+async fn read_snapshot(
+    rpc: &dyn SolanaRpc,
+    cancel: &CancellationToken,
+    id: InstrumentId,
+    meta: &InstrMeta,
+    expected_version: u32,
+) -> Option<InstrSnapshot> {
+    let account = meta.account.to_string();
+    let fetched = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return None,
+        fetched = rpc.get_account_info(&account, Some((0, INSTR_SNAPSHOT_LEN as u64))) => fetched,
+    };
+    let (slot, bytes) = match fetched {
+        Ok(Some(account)) => account,
+        Ok(None) => {
+            log::warn!("deriverse account read for {id}: no such account");
+            return None;
+        }
+        Err(_) => {
+            log::warn!("deriverse account read failed for {id}");
+            return None;
+        }
+    };
+    decode_instr_account(&bytes, slot, expected_version)
+        .map_err(|e| log::error!("deriverse account read decode failed for {id}: {e}"))
+        .ok()
+}
+
+/// Emit a REST read as `id`'s quote, and record it as the last one. A
+/// one-sided book emits nothing.
+fn emit_read(
+    snap: &InstrSnapshot,
+    id: InstrumentId,
+    meta: &InstrMeta,
+    freshness: &FeedFreshness,
+    instruments: &Arc<RwLock<HashMap<InstrumentId, InstrumentAny>>>,
+    sender: &EventSender<DataEvent>,
+    clock: &AtomicTime,
+) {
+    let (pp, sp, decs) = precision_of(instruments, &id, meta);
+    let ts = clock.get_time_ns();
+    let Some(tick) = snapshot_to_quote(snap, id, pp, sp, decs, ts) else {
+        return;
+    };
+    if let (Some(b), Some(a)) = (snap.spot_bids.top(), snap.spot_asks.top()) {
+        freshness.set_last_tob(id, b.px, a.px);
+    }
+    freshness.count_quote();
+    let _ = sender.send(DataEvent::Data(Data::Quote(tick)));
 }
 
 fn precision_of(
@@ -615,6 +781,7 @@ impl DataClient for DeriverseDataClient {
     fn reset(&mut self) -> anyhow::Result<()> {
         self.end_session();
         self.subscriptions.write().expect("subs lock").clear();
+        self.freshness.forget_instruments();
         Ok(())
     }
 
@@ -650,6 +817,8 @@ impl DataClient for DeriverseDataClient {
             .map(|(id, meta)| (*id, meta.clone()))
             .collect();
         for (id, meta) in held {
+            // A new socket: nothing has contradicted it.
+            self.freshness.clear_contradictions(&id);
             self.spawn_quote_drain(id, meta);
         }
         self.is_connected.store(true, Ordering::Release);
@@ -772,7 +941,7 @@ mod tests {
 
     #[test]
     fn freshness_is_strictly_monotone() {
-        let f = FeedFreshness::new(50);
+        let f = FeedFreshness::new(50).expect("threshold");
         let id = InstrumentId::from("WSOL-USDC.DERIVERSE");
         assert!(f.try_advance(id, 100));
         assert!(!f.try_advance(id, 100), "equal slot must drop");
@@ -892,9 +1061,65 @@ mod tests {
         );
     }
 
+    /// A threshold of 0 degraded every subscription for good: the config's,
+    /// or the one `FeedFreshness::default()` gave.
+    #[test]
+    fn a_threshold_of_zero_is_refused() {
+        assert!(FeedFreshness::new(0).is_err());
+        let config = DeriverseDataClientConfig {
+            staleness_threshold_slots: 0,
+            ..DeriverseDataClientConfig::default()
+        };
+        let error = DeriverseDataClient::new(ClientId::from("DERIVERSE"), config)
+            .expect_err("a threshold of 0");
+        assert_eq!(error.to_string(), "staleness_threshold_slots is 0");
+    }
+
+    /// One read that contradicts the socket may have raced a notification
+    /// in flight: the subscription is unserved at the second.
+    #[test]
+    fn a_subscription_is_unserved_at_its_second_contradiction() {
+        let f = FeedFreshness::new(50).expect("threshold");
+        let id = InstrumentId::from("WSOL-USDC.DERIVERSE");
+        assert!(!f.is_unserved(&id));
+        f.contradict(id);
+        assert!(!f.is_unserved(&id));
+        f.clear_contradictions(&id);
+        f.contradict(id);
+        assert!(!f.is_unserved(&id));
+        f.contradict(id);
+        assert!(f.is_unserved(&id));
+        f.clear_contradictions(&id);
+        assert!(!f.is_unserved(&id));
+    }
+
+    #[test]
+    fn forgetting_the_instruments_keeps_the_heartbeat_and_the_counters() {
+        let f = FeedFreshness::new(50).expect("threshold");
+        let id = InstrumentId::from("WSOL-USDC.DERIVERSE");
+        f.note_heartbeat(10);
+        assert!(f.try_advance(id, 9));
+        f.set_last_tob(id, 1, 2);
+        f.set_degraded(id, true);
+        f.contradict(id);
+        f.contradict(id);
+        f.count_quote();
+        f.forget_instruments();
+        assert_eq!(
+            (
+                f.last_slot(&id),
+                f.last_tob(&id),
+                f.is_degraded(&id),
+                f.is_unserved(&id)
+            ),
+            (None, None, false, false)
+        );
+        assert_eq!((f.heartbeat_slot(), f.quotes_emitted_count()), (10, 1));
+    }
+
     #[test]
     fn degraded_flag_round_trips_and_heartbeat_maxes() {
-        let f = FeedFreshness::new(50);
+        let f = FeedFreshness::new(50).expect("threshold");
         let id = InstrumentId::from("WSOL-USDC.DERIVERSE");
         assert!(!f.is_degraded(&id));
         f.set_degraded(id, true);

@@ -86,7 +86,7 @@
 //! | `generate_order_status_reports` | a §1.8 `SpotClientInfo` read of the command's instrument, else of every `SpotOrders` row inside the directory: a bid or ask count > 0 ⇒ `Err(DERIVERSE_RESTING_ORDERS)`, else `Ok(vec![])`; `generate_order_status_report` ⇒ `Ok(None)` | §2.4, Inv 16 |
 //! | `generate_fill_reports` | the session's emitted `OrderFilled`s as `FillReport`s, filtered per the command | §2.4 |
 //! | `generate_position_status_reports` | `Ok(vec![])` | §2.4 |
-//! | `generate_mass_status` | the three report sets above; an `Err` propagates | §2.4 |
+//! | `generate_mass_status` | the trait's default: the three report sets above; an `Err` propagates under a context naming its set | §2.4 |
 //!
 //! | `retain_unresolved_submissions` | `true`: a node closes no unacknowledged order of this client (spec Invariant 5) | §2.4 |
 //! | `provides_bulk_position_coverage` | `false`: an absent position report is no evidence of a flat position | §2.4 |
@@ -126,9 +126,7 @@ use nautilus_model::identifiers::{
 };
 use nautilus_model::instruments::{Instrument, InstrumentAny};
 use nautilus_model::orders::{Order, OrderAny};
-use nautilus_model::reports::{
-    ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport,
-};
+use nautilus_model::reports::{FillReport, OrderStatusReport, PositionStatusReport};
 use nautilus_model::types::fixed::mantissa_exponent_to_fixed_i128;
 use nautilus_model::types::money::MoneyRaw;
 use nautilus_model::types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity};
@@ -1603,68 +1601,6 @@ impl ExecutionClient for DeriverseExecutionClient {
         _cmd: &GeneratePositionStatusReports,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
         Ok(Vec::new())
-    }
-
-    /// The order, fill and position reports; an `Err` propagates (spec
-    /// §2.4).
-    async fn generate_mass_status(
-        &self,
-        lookback_mins: Option<u64>,
-    ) -> anyhow::Result<Option<ExecutionMassStatus>> {
-        let ts_init = self.clock.get_time_ns();
-        let start = lookback_mins.map(|mins| {
-            UnixNanos::from(
-                ts_init
-                    .as_u64()
-                    .saturating_sub(mins.saturating_mul(60_000_000_000)),
-            )
-        });
-        let orders = self
-            .generate_order_status_reports(&GenerateOrderStatusReports::new(
-                UUID4::new(),
-                ts_init,
-                false,
-                None,
-                start,
-                None,
-                None,
-                None,
-            ))
-            .await?;
-        let fills = self
-            .generate_fill_reports(GenerateFillReports::new(
-                UUID4::new(),
-                ts_init,
-                None,
-                None,
-                start,
-                None,
-                None,
-                None,
-            ))
-            .await?;
-        let positions = self
-            .generate_position_status_reports(&GeneratePositionStatusReports::new(
-                UUID4::new(),
-                ts_init,
-                None,
-                start,
-                None,
-                None,
-                None,
-            ))
-            .await?;
-        let mut mass = ExecutionMassStatus::new(
-            self.core.client_id,
-            self.core.account_id,
-            *DERIVERSE_VENUE,
-            ts_init,
-            None,
-        );
-        mass.add_order_reports(orders);
-        mass.add_fill_reports(fills);
-        mass.add_position_reports(positions);
-        Ok(Some(mass))
     }
 }
 

@@ -32,7 +32,7 @@ use std::sync::Arc;
 use solana_pubkey::Pubkey;
 
 use nautilus_deriverse::common::consts::{DF, USDC_MINT};
-use nautilus_deriverse::config::{CliArgs, DeriverseExecClientConfig};
+use nautilus_deriverse::config::{CliArgs, DeriverseExecClientConfig, Takes};
 use nautilus_deriverse::decode::client::{
     client_spot_token_balance, decode_client_primary, qty_target_from_balance,
 };
@@ -46,14 +46,14 @@ use nautilus_deriverse::tx::build::{
 use nautilus_deriverse::tx::keys::{load_signing_key, signer_pubkey};
 use nautilus_deriverse::tx::send::{SubmitOutcome, TxLedger, TxRecord, TxSender};
 
-const VALUE_FLAGS: &[&str] = &[
-    "--keypair",
-    "--instr",
-    "--side",
-    "--notional-usd",
-    "--qty",
-    "--offset-pct",
-    "--order-id",
+const VALUE_FLAGS: &[(&str, Takes)] = &[
+    ("--keypair", Takes::Text),
+    ("--instr", Takes::U32),
+    ("--side", Takes::OneOf(&["bid", "ask"])),
+    ("--notional-usd", Takes::Number),
+    ("--qty", Takes::Number),
+    ("--offset-pct", Takes::Number),
+    ("--order-id", Takes::I64),
 ];
 const SWITCHES: &[&str] = &["--flatten", "--marketable", "--ioc", "--allow-large"];
 
@@ -105,16 +105,18 @@ fn placing_line(order: &NewSpotOrderArgs, side: &str, (bid, ask): (f64, f64)) ->
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let cli = CliArgs::parse(&std::env::args().collect::<Vec<_>>(), VALUE_FLAGS, SWITCHES)?;
-    let cmd = cli.subcommand().unwrap_or_default();
+    let cli = CliArgs::parse(
+        &std::env::args().collect::<Vec<_>>(),
+        &["place", "cancel"],
+        VALUE_FLAGS,
+        SWITCHES,
+    )?;
+    let cmd = cli.subcommand();
     let keypair_path = cli.required("--keypair")?;
-    let instr_id: u32 = cli.value("--instr").unwrap_or("0").parse()?;
+    let instr_id = cli.u32("--instr").unwrap_or(0);
+    // The venue's cancel instruction names the side too.
     let side_str = cli.required("--side")?;
-    let side: u8 = match side_str {
-        "bid" => 0,
-        "ask" => 1,
-        other => anyhow::bail!("--side must be bid|ask, got {other}"),
-    };
+    let side = u8::from(side_str == "ask");
     let cfg = DeriverseExecClientConfig {
         keypair_path: Some(keypair_path.into()),
         ..Default::default()
@@ -159,9 +161,8 @@ async fn main() -> anyhow::Result<()> {
 
     match cmd {
         "place" => {
-            let notional_arg: Option<f64> =
-                cli.value("--notional-usd").map(str::parse).transpose()?;
-            let qty_arg: Option<f64> = cli.value("--qty").map(str::parse).transpose()?;
+            let notional_arg = cli.f64("--notional-usd");
+            let qty_arg = cli.f64("--qty");
             let flatten = cli.switch("--flatten");
             anyhow::ensure!(
                 usize::from(notional_arg.is_some())
@@ -172,7 +173,7 @@ async fn main() -> anyhow::Result<()> {
             );
             let marketable = cli.switch("--marketable") || flatten;
             let ioc = cli.switch("--ioc") || marketable;
-            let offset_pct: f64 = cli.value("--offset-pct").unwrap_or("-30").parse()?;
+            let offset_pct = cli.f64("--offset-pct").unwrap_or(-30.0);
             // Live TOB for pricing.
             let (slot, bytes) = rpc
                 .get_account_info(&meta.account.to_string(), Some((0, 2344)))
@@ -345,7 +346,9 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         "cancel" => {
-            let order_id: i64 = cli.required("--order-id")?.parse()?;
+            let order_id = cli
+                .i64("--order-id")
+                .ok_or_else(|| anyhow::anyhow!("missing required --order-id <value>"))?;
             let ix = builder.spot_order_cancel_ix(&SpotOrderCancelArgs {
                 instr_id,
                 side,
@@ -373,7 +376,7 @@ async fn main() -> anyhow::Result<()> {
                 SubmitOutcome::Rejected { reason, .. } => anyhow::bail!("REJECTED: {reason}"),
             }
         }
-        other => anyhow::bail!("unknown subcommand: {other} (place|cancel)"),
+        other => unreachable!("{other}: not a subcommand CliArgs::parse admits"),
     }
     Ok(())
 }

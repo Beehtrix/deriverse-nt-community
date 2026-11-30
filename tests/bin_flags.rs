@@ -3,8 +3,15 @@
 //! the run went on with the flag's default: `drv-spot-order place --instr=1`
 //! sent to instrument 0.
 //!
+//! So is a line without the bin's subcommand, one whose first word is not a
+//! subcommand, and a value its flag does not take: `drv-probe --minutes 2`
+//! ran `version`, and `drv-spot-order place --offset-pct NaN` priced an ask
+//! at 0. The word that is not read is not echoed.
+//!
 //! Each bin runs against a loopback listener that counts the connections it
-//! is offered, in a directory of its own.
+//! is offered, in a directory of its own. Every run names the listener for
+//! both endpoints: a line read otherwise than the test expects does not
+//! reach the default ones.
 
 use std::io::Read as _;
 use std::net::{TcpListener, TcpStream};
@@ -24,6 +31,8 @@ struct Bin {
     joined: &'static [&'static str],
     /// The bin's flags that take no value.
     switches: &'static [&'static str],
+    /// `(flag, a value it does not take, what the refusal says)`.
+    bad: &'static [(&'static str, &'static str, &'static str)],
 }
 
 /// `{rpc}` and `{ws}` are the listener, `{dir}` the run's directory, `{key}`
@@ -39,6 +48,15 @@ const BINS: &[Bin] = &[
             "--out-dir={dir}",
         ],
         switches: &[],
+        bad: &[
+            (
+                "--account",
+                "wallet",
+                "--account needs one of instr|spot-client-infos",
+            ),
+            ("--instr", "x1", "--instr needs a whole number"),
+            ("--out-dir", "", "--out-dir needs a value"),
+        ],
     },
     Bin {
         exe: env!("CARGO_BIN_EXE_drv-exec-live"),
@@ -53,6 +71,7 @@ const BINS: &[Bin] = &[
         ],
         joined: &["--keypair={key}", "--out={dir}/run.jsonl", "--qty=0.05"],
         switches: &[],
+        bad: &[("--qty", "NaN", "--qty needs a finite number")],
     },
     Bin {
         exe: env!("CARGO_BIN_EXE_drv-probe"),
@@ -60,6 +79,10 @@ const BINS: &[Bin] = &[
         base: &["--rpc-url", "{rpc}", "--ws-url", "{ws}"],
         joined: &["--minutes=1", "--instr=1"],
         switches: &[],
+        bad: &[
+            ("--minutes", "2.5", "--minutes needs a whole number"),
+            ("--instr", "-1", "--instr needs a whole number"),
+        ],
     },
     Bin {
         exe: env!("CARGO_BIN_EXE_drv-setup"),
@@ -67,6 +90,7 @@ const BINS: &[Bin] = &[
         base: &["--keypair", "{dir}/wallet.json"],
         joined: &["--keypair={dir}/wallet.json", "--usdc=5"],
         switches: &[],
+        bad: &[("--usdc", "inf", "--usdc needs a finite number")],
     },
     Bin {
         exe: env!("CARGO_BIN_EXE_drv-spot-order"),
@@ -91,6 +115,18 @@ const BINS: &[Bin] = &[
             "--order-id=7",
         ],
         switches: &["--flatten", "--marketable", "--ioc", "--allow-large"],
+        bad: &[
+            ("--offset-pct", "NaN", "--offset-pct needs a finite number"),
+            ("--qty", "inf", "--qty needs a finite number"),
+            (
+                "--notional-usd",
+                "five",
+                "--notional-usd needs a finite number",
+            ),
+            ("--side", "sideways", "--side needs one of bid|ask"),
+            ("--order-id", "7.5", "--order-id needs an integer"),
+            ("--instr", "one", "--instr needs a whole number"),
+        ],
     },
 ];
 
@@ -142,6 +178,18 @@ struct Outcome {
 
 /// Run `bin` with `args` in a new directory.
 fn run(bin: &Bin, args: &[&str], listener: &Listener, key: &Path, n: usize) -> Outcome {
+    run_as(bin, bin.subcommand, args, listener, key, n)
+}
+
+/// Run `bin` with `first` as its first argument, then `args`.
+fn run_as(
+    bin: &Bin,
+    first: Option<&str>,
+    args: &[&str],
+    listener: &Listener,
+    key: &Path,
+    n: usize,
+) -> Outcome {
     let dir = std::env::temp_dir().join(format!("{}-drv-flags-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("run dir");
@@ -151,10 +199,15 @@ fn run(bin: &Bin, args: &[&str], listener: &Listener, key: &Path, n: usize) -> O
             .replace("{dir}", &dir.display().to_string())
             .replace("{key}", &key.display().to_string())
     };
+    let endpoints = [("--rpc-url", "{rpc}"), ("--ws-url", "{ws}")]
+        .into_iter()
+        .filter(|(flag, _)| !args.contains(flag))
+        .flat_map(|(flag, url)| [flag.to_string(), fill(url)]);
     let before = listener.offered.load(Ordering::SeqCst);
     let output = Command::new(bin.exe)
-        .args(bin.subcommand)
+        .args(first)
         .args(args.iter().map(|arg| fill(arg)))
+        .args(endpoints)
         .env_remove("RUST_LOG")
         .output()
         .expect("the bin runs");
@@ -168,11 +221,15 @@ fn run(bin: &Bin, args: &[&str], listener: &Listener, key: &Path, n: usize) -> O
     outcome
 }
 
-fn wallet_keypair() -> PathBuf {
+/// A wallet keypair file of the test named `test`.
+fn wallet_keypair(test: &str) -> PathBuf {
     let key = SigningKey::from_bytes(&[7u8; 32]);
     let mut bytes = key.to_bytes().to_vec();
     bytes.extend_from_slice(&key.verifying_key().to_bytes());
-    let path = std::env::temp_dir().join(format!("{}-drv-flags-wallet.json", std::process::id()));
+    let path = std::env::temp_dir().join(format!(
+        "{}-drv-flags-{test}-wallet.json",
+        std::process::id()
+    ));
     std::fs::write(&path, serde_json::to_string(&bytes).expect("json")).expect("keypair file");
     path
 }
@@ -188,7 +245,7 @@ fn without<'a>(base: &[&'a str], flag: &str) -> Vec<&'a str> {
 #[test]
 fn every_bin_refuses_a_flag_joined_to_a_value_before_it_connects_or_writes() {
     let listener = Listener::start();
-    let key = wallet_keypair();
+    let key = wallet_keypair("joined");
     let mut n = 0;
     let mut failures = Vec::new();
     for bin in BINS {
@@ -224,6 +281,66 @@ fn every_bin_refuses_a_flag_joined_to_a_value_before_it_connects_or_writes() {
             if !(got.refused && got.stderr.contains(&says) && got.connections + got.files == 0) {
                 failures.push(format!(
                     "{name} {joined}: refused={} connections={} files={} stderr={:?}",
+                    got.refused,
+                    got.connections,
+                    got.files,
+                    got.stderr.lines().last().unwrap_or_default()
+                ));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&key);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn every_bin_refuses_a_line_it_does_not_take_before_it_connects_or_writes() {
+    const WORD: &str = "sk-SECRET";
+    let listener = Listener::start();
+    let key = wallet_keypair("refused");
+    let mut n = 1_000;
+    let mut failures = Vec::new();
+    for bin in BINS {
+        let name = Path::new(bin.exe)
+            .file_name()
+            .expect("bin name")
+            .to_string_lossy();
+        let mut lines: Vec<(Option<&str>, Vec<&str>, &str)> = match bin.subcommand {
+            Some(_) => vec![
+                (None, bin.base.to_vec(), "a subcommand is required ("),
+                (
+                    Some(WORD),
+                    bin.base.to_vec(),
+                    "argument 1 is not a subcommand of this tool (",
+                ),
+            ],
+            None => vec![(
+                Some(WORD),
+                bin.base.to_vec(),
+                "argument 1 is neither the subcommand, a flag nor a flag's value",
+            )],
+        };
+        for (flag, value, says) in bin.bad {
+            let mut args = without(bin.base, flag);
+            args.extend([*flag, *value]);
+            lines.push((bin.subcommand, args, says));
+        }
+        for (first, args, says) in lines {
+            n += 1;
+            let got = run_as(bin, first, &args, &listener, &key, n);
+            let last = args.last().copied().unwrap_or_default();
+            let echoed = got.stderr.contains(WORD)
+                || (args.len() > bin.base.len() && !last.is_empty() && {
+                    // The refusal names the flag; the value follows nowhere.
+                    got.stderr.replace(says, "").contains(last)
+                });
+            if !(got.refused
+                && got.stderr.contains(says)
+                && !echoed
+                && got.connections + got.files == 0)
+            {
+                failures.push(format!(
+                    "{name} {first:?} {args:?}: refused={} echoed={echoed} connections={} files={} stderr={:?}",
                     got.refused,
                     got.connections,
                     got.files,

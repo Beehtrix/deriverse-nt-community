@@ -3233,7 +3233,13 @@ async fn mass_status_errs_when_venue_holds_resting_orders() {
         .generate_mass_status(None)
         .await
         .expect_err("a resting order is Err");
-    assert!(e.to_string().starts_with(DERIVERSE_RESTING_ORDERS), "{e:#}");
+    // The reason is the error's cause, under the trait default's context.
+    assert!(
+        e.root_cause()
+            .to_string()
+            .starts_with(DERIVERSE_RESTING_ORDERS),
+        "{e:#}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

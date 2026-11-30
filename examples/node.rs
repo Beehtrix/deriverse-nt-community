@@ -13,8 +13,9 @@
 //! | `post-only` | LIMIT GTC BUY `QTY`, post-only, at best bid × 0.95 | `Denied(UNSUPPORTED_POST_ONLY)` alone, in `on_order_denied`; nothing sent |
 //!
 //! Each step is recorded in the strategy callback of its name. The run
-//! prints `drv-node <command>: <steps>`, then `PASS` or `FAIL: <why>`, and
-//! exits 0 iff it passed and the node stopped clean. Ctrl-C stops the node.
+//! prints `drv-node <command>: <steps>`, whatever the node's end, then `PASS`
+//! or `FAIL: <why>`, and exits 0 iff it passed and the node stopped clean.
+//! Ctrl-C stops the node.
 
 use std::cell::RefCell;
 use std::fmt;
@@ -37,10 +38,13 @@ use nautilus_model::types::{Price, Quantity};
 use nautilus_trading::nautilus_strategy;
 use nautilus_trading::strategy::{Strategy, StrategyConfig, StrategyCore};
 
-use nautilus_deriverse::config::{CliArgs, DeriverseDataClientConfig, DeriverseExecClientConfig};
+use nautilus_deriverse::config::{
+    CliArgs, DeriverseDataClientConfig, DeriverseExecClientConfig, Takes,
+};
 use nautilus_deriverse::factories::{DeriverseDataClientFactory, DeriverseExecutionClientFactory};
 
 const USAGE: &str = "drv-node <ioc-nomatch|ioc-fill|post-only> --keypair <path>";
+const SUBCOMMANDS: &[&str] = &["ioc-nomatch", "ioc-fill", "post-only"];
 const INSTRUMENT_ID: &str = "WSOL-USDC.DERIVERSE";
 const CID: &str = "O-DRV-NODE";
 /// The instrument's minimum quantity (venue error 130 below it).
@@ -203,7 +207,9 @@ fn verdict(rung: Rung, run: &Run) -> Result<(), String> {
     }
 }
 
-async fn run(rung: Rung, cli: &CliArgs) -> anyhow::Result<Run> {
+/// What the strategy saw, and how the node ended. `Err`: the node was not
+/// built.
+async fn run(rung: Rung, cli: &CliArgs) -> anyhow::Result<(Run, anyhow::Result<()>)> {
     let endpoint = cli.endpoint();
     let data_config = DeriverseDataClientConfig::default().with_endpoint(&endpoint);
     let exec_config = DeriverseExecClientConfig {
@@ -251,57 +257,54 @@ async fn run(rung: Rung, cli: &CliArgs) -> anyhow::Result<Run> {
         }
         handle.stop();
     };
-    {
+    let ended = {
         let running = node.run();
         tokio::pin!(running);
         tokio::select! {
             ran = &mut running => ran,
             () = watchdog => running.await,
         }
-        .context("the node did not stop clean")?;
-    }
-    Ok(seen.take())
+        .context("the node did not stop clean")
+    };
+    Ok((seen.take(), ended))
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
-    let parsed = CliArgs::parse(&argv, &["--keypair"], &[]).and_then(|cli| {
-        let rung = match cli.subcommand() {
-            Some("ioc-nomatch") => Rung::IocNomatch,
-            Some("ioc-fill") => Rung::IocFill,
-            Some("post-only") => Rung::PostOnly,
-            _ => anyhow::bail!("a command is required"),
-        };
-        Ok((rung, cli))
-    });
-    let (rung, cli) = match parsed {
-        Ok(v) => v,
+    let cli = match CliArgs::parse(&argv, SUBCOMMANDS, &[("--keypair", Takes::Text)], &[]) {
+        Ok(cli) => cli,
         Err(e) => {
             eprintln!("{e:#}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
-    let seen = match run(rung, &cli).await {
-        Ok(seen) => seen,
+    let rung = match cli.subcommand() {
+        "ioc-nomatch" => Rung::IocNomatch,
+        "ioc-fill" => Rung::IocFill,
+        "post-only" => Rung::PostOnly,
+        other => unreachable!("{other}: not a subcommand CliArgs::parse admits"),
+    };
+    let (seen, ended) = match run(rung, &cli).await {
+        Ok(ran) => ran,
         Err(e) => {
             println!("FAIL: {e:#}");
             return ExitCode::FAILURE;
         }
     };
-    println!(
-        "drv-node {}: {:?}",
-        cli.subcommand().unwrap_or_default(),
-        seen.steps
-    );
-    match verdict(rung, &seen) {
-        Ok(()) => {
-            println!("PASS");
-            ExitCode::SUCCESS
-        }
-        Err(why) => {
-            println!("FAIL: {why}");
-            ExitCode::FAILURE
-        }
+    println!("drv-node {}: {:?}", cli.subcommand(), seen.steps);
+    let why: Vec<String> = [
+        verdict(rung, &seen).err(),
+        ended.err().map(|e| format!("{e:#}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if why.is_empty() {
+        println!("PASS");
+        ExitCode::SUCCESS
+    } else {
+        println!("FAIL: {}", why.join("; "));
+        ExitCode::FAILURE
     }
 }

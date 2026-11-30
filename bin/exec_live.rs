@@ -63,7 +63,7 @@ use nautilus_model::instruments::{Instrument, InstrumentAny};
 use nautilus_model::orders::{Order, OrderAny};
 
 use nautilus_deriverse::common::consts::{DF, INSTR_SNAPSHOT_LEN, PRICE_PRECISION};
-use nautilus_deriverse::config::{CliArgs, DeriverseExecClientConfig};
+use nautilus_deriverse::config::{CliArgs, DeriverseExecClientConfig, Takes};
 use nautilus_deriverse::data::instrument_from_meta;
 use nautilus_deriverse::decode::client::client_spot_token_balance;
 use nautilus_deriverse::decode::instr::decode_instr_account;
@@ -1081,22 +1081,19 @@ struct Args {
     qty: f64,
 }
 
-const USAGE: &str = "drv-exec-live <gate0|ioc-nomatch|ioc-fill|sell-back> --keypair <path> --out <file.jsonl> [--qty <q>]";
+const SUBCOMMANDS: &[&str] = &["gate0", "ioc-nomatch", "ioc-fill", "sell-back"];
 
 fn parse_args(cli: &CliArgs) -> anyhow::Result<Args> {
     let cmd = match cli.subcommand() {
-        Some("gate0") => Cmd::Gate0,
-        Some("ioc-nomatch") => Cmd::IocNomatch,
-        Some("ioc-fill") => Cmd::IocFill,
-        Some("sell-back") => Cmd::SellBack,
-        _ => anyhow::bail!("usage: {USAGE}"),
+        "gate0" => Cmd::Gate0,
+        "ioc-nomatch" => Cmd::IocNomatch,
+        "ioc-fill" => Cmd::IocFill,
+        "sell-back" => Cmd::SellBack,
+        other => unreachable!("{other}: not a subcommand CliArgs::parse admits"),
     };
     let keypair = cli.value("--keypair").context("--keypair <path>")?.into();
     let out = cli.value("--out").context("--out <file.jsonl>")?.into();
-    let qty = match (
-        cmd,
-        cli.value("--qty").map(|q| q.parse::<f64>()).transpose()?,
-    ) {
+    let qty = match (cmd, cli.f64("--qty")) {
         (Cmd::SellBack, Some(q)) => {
             anyhow::ensure!(
                 (LIVE_QTY..=SELL_BACK_MAX_QTY).contains(&q),
@@ -1119,7 +1116,12 @@ fn parse_args(cli: &CliArgs) -> anyhow::Result<Args> {
 async fn run() -> anyhow::Result<bool> {
     let cli = CliArgs::parse(
         &std::env::args().collect::<Vec<_>>(),
-        &["--keypair", "--out", "--qty"],
+        SUBCOMMANDS,
+        &[
+            ("--keypair", Takes::Text),
+            ("--out", Takes::Text),
+            ("--qty", Takes::Number),
+        ],
         &[],
     )?;
     let args = parse_args(&cli)?;

@@ -214,8 +214,34 @@ Every field is optional and defaults to Deriverse mainnet:
 | `program_version` | mainnet version | Override **together with** `program_id` to target devnet |
 | `commitment` | `Confirmed` | Solana commitment level |
 | `http_timeout_secs` | — | HTTP request timeout |
-| `reconcile_interval_secs` | — | How often to re-fetch a snapshot and check it against the live feed |
-| `staleness_threshold_slots` | — | How many slots without an update before the feed is flagged stale |
+| `reconcile_interval_secs` | — | How often to re-fetch every instrument's snapshot and check it against the live feed |
+| `staleness_threshold_slots` | — | A slot heartbeat silent for this many slots, at 600 ms each, flags every subscription's feed degraded. 0 is refused |
+
+An instrument's first quote is a snapshot read, made when it is subscribed
+and again at every `connect`. After that a quote comes from the socket, which
+notifies on a change only, or from a snapshot check that found a top price
+the last quote did not have. The checks compare top prices, not sizes.
+
+The feed logs an instrument `DEGRADED` (at `ERROR`, and `recovered` at `WARN`)
+in two cases:
+
+- the slot heartbeat is silent;
+- the socket is not serving the instrument: two snapshot checks found the top
+  price moved, and the socket delivered no notification for it since the first
+  of them. A notification clears it, and so does the next `connect`.
+
+A quiet book, a failed snapshot read and the commitment level do not flag it.
+What the flag does not see:
+
+- A subscription the socket has stopped serving is flagged only once its top
+  price has moved before two checks. Until then its quotes come from the
+  checks: a price is one interval old at most, and a size that changes at an
+  unchanged price is not emitted.
+- A change that lands between an instrument's first read and the socket's
+  confirmation of its subscription reaches the feed at the next check, not
+  before.
+- An account that no longer decodes logs an `ERROR` for every notification and
+  every read, and is not flagged.
 
 `rpc_url` and `ws_url`, here and in the exec config, carry no credential: no
 key in the path or query. A keyed provider is authenticated by header: put the
@@ -393,9 +419,10 @@ logs `Submission recovery exhausted` once and leaves the order in flight;
 the confirmation or the expiry proof then closes it. Two things follow. A
 node you stop while an order is still unresolved says so: `run()` returns
 `Submission recovery incomplete at shutdown`, naming the order. And an order
-left in flight by a process that died stays in flight after a restart, since
-the record of what was sent lives in the process: settle it by hand against
-the chain.
+still in flight when the process dies is not followed up by the next one: the
+record of what was sent lives in the process. With a cache database the order
+comes back `SUBMITTED` and stays so; without one the new node does not know
+it at all. Either way, settle it by hand against the chain.
 
 The client reports no positions, and tells the node that too
 (`provides_bulk_position_coverage` is `false`): a spot holding is a balance
@@ -440,7 +467,9 @@ sides.
 
 **What is not implemented**, so you know not to reach for it: trade ticks, order
 book deltas or snapshots, bars, and instrument discovery. Subscribing to those
-will not produce data. Order submission through Nautilus is covered in
+will not produce data. Positions are not corrected against the venue: the
+node's position is what your fills through this node built, and a holding
+bought, sold or moved outside it does not show. Order submission through Nautilus is covered in
 [Execution](#execution) above — spot, IOC-only; this example only implements
 `DataActor`, so it has no `submit_order` to call. `examples/node.rs` is a
 complete strategy that submits one order inside a node; `drv-exec-live`, in
@@ -462,7 +491,7 @@ and safe to run against mainnet at any time:
 | `drv-probe soak --minutes N` | Runs the real data client for N minutes and verifies quote monotonicity and reconciliation |
 | `drv-capture` | Saves an instrument account snapshot into `tests/fixtures/` |
 | `drv-setup` | Wallet onboarding — `keygen`, `check`, `init-deposit` (**sends transactions**) |
-| `drv-spot-order` | Attended spot order place/cancel, bypassing Nautilus (**sends transactions**) |
+| `drv-spot-order` | Attended spot order `place` / `cancel`, bypassing Nautilus; both take `--side bid\|ask`, since the venue's cancel names the side (**sends transactions**) |
 | `drv-exec-live` | Attended harness that submits a spot IOC order through the `ExecutionClient` itself — the worked reference for driving it outside a strategy (**sends transactions**) |
 | `drv-node` (example) | One `LiveNode` at its default config with both clients and a strategy that sends one order on the first quote — the worked reference for running the adapter in a node (**sends transactions**) |
 

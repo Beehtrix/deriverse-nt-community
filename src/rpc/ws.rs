@@ -112,9 +112,14 @@ pub struct DeriverseRpcSubscriptionClient {
 }
 
 impl DeriverseRpcSubscriptionClient {
-    #[must_use]
-    pub fn new(ws_url: String, commitment: Commitment, api_key: Option<ApiKey>) -> Self {
-        Self {
+    /// `Err` when `ws_url` is not an absolute `ws` or `wss` URL.
+    pub fn new(
+        ws_url: String,
+        commitment: Commitment,
+        api_key: Option<ApiKey>,
+    ) -> anyhow::Result<Self> {
+        super::endpoint_host("ws_url", &ws_url, super::WS_SCHEMES)?;
+        Ok(Self {
             ws_url,
             commitment,
             api_key,
@@ -122,7 +127,7 @@ impl DeriverseRpcSubscriptionClient {
             resubscribe: Arc::new(tokio::sync::Notify::new()),
             cancel: CancellationToken::new(),
             started: AtomicBool::new(false),
-        }
+        })
     }
 
     fn register(&self, kind: SubKind, sink: SubSink) {
@@ -483,7 +488,8 @@ mod tests {
             "wss://unused.invalid".to_string(),
             Commitment::Confirmed,
             None,
-        );
+        )
+        .expect("client");
         let rx = client.account_subscribe("SomePubkey".to_string());
         (client, rx)
     }
@@ -566,7 +572,8 @@ mod tests {
             "wss://unused.invalid".to_string(),
             Commitment::Confirmed,
             None,
-        );
+        )
+        .expect("client");
         let mut rx = client.slot_subscribe();
         client.registry.lock().unwrap().pending.insert(1, 0);
         handle_text(r#"{"id":1,"result":9}"#, &client.registry);
@@ -591,7 +598,8 @@ mod tests {
             format!("ws://{}", listener.local_addr().expect("addr")),
             Commitment::Confirmed,
             None,
-        );
+        )
+        .expect("client");
         let slots = client.slot_subscribe();
         client.connect();
         (client, listener, slots)

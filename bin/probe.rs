@@ -22,8 +22,8 @@ use nautilus_model::data::Data;
 use nautilus_model::identifiers::ClientId;
 
 use nautilus_deriverse::common::consts::{PROGRAM_ID, PROGRAM_VERSION};
-use nautilus_deriverse::config::{CliArgs, DeriverseDataClientConfig};
-use nautilus_deriverse::data::{DeriverseDataClient, FeedFreshness};
+use nautilus_deriverse::config::{CliArgs, DeriverseDataClientConfig, Takes};
+use nautilus_deriverse::data::{instrument_from_meta, DeriverseDataClient, FeedFreshness};
 use nautilus_deriverse::decode::instr::decode_instr_account;
 use nautilus_deriverse::rpc::SolanaRpc;
 use nautilus_deriverse::tx::accounts::resolve_directory;
@@ -43,19 +43,20 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let cli = CliArgs::parse(
         &std::env::args().collect::<Vec<_>>(),
-        &["--instr", "--minutes"],
+        &["version", "account", "soak"],
+        &[("--instr", Takes::U32), ("--minutes", Takes::U64)],
         &[],
     )?;
     let cfg = DeriverseDataClientConfig::default().with_endpoint(&cli.endpoint());
     eprintln!("endpoints: {}", cfg.endpoints()?);
-    match cli.subcommand().unwrap_or("version") {
+    match cli.subcommand() {
         "version" => {
             let rpc = cfg.rpc_client()?;
             println!("slot: {}", rpc.get_slot().await?);
             println!("block height: {}", rpc.get_block_height().await?);
         }
         "account" => {
-            let instr_id: u32 = cli.value("--instr").unwrap_or("0").parse()?;
+            let instr_id = cli.u32("--instr").unwrap_or(0);
             let rpc = cfg.rpc_client()?;
             let program_id = Pubkey::from_str(PROGRAM_ID)?;
             let dir = resolve_directory(&rpc, &program_id, PROGRAM_VERSION).await?;
@@ -76,34 +77,32 @@ async fn main() -> anyhow::Result<()> {
             );
         }
         "soak" => {
-            let minutes: u64 = cli.value("--minutes").unwrap_or("5").parse()?;
-            let instr_id: u32 = cli.value("--instr").unwrap_or("0").parse()?;
+            let minutes = cli.u64("--minutes").unwrap_or(5);
+            let instr_id = cli.u32("--instr").unwrap_or(0);
+            // The id the data client builds for instrument `instr_id`.
+            let rpc = cfg.rpc_client()?;
+            let dir =
+                resolve_directory(&rpc, &Pubkey::from_str(PROGRAM_ID)?, PROGRAM_VERSION).await?;
+            let meta = dir
+                .instruments
+                .get(&instr_id)
+                .ok_or_else(|| anyhow::anyhow!("instr {instr_id} not found"))?;
+            let (id, _) = instrument_from_meta(meta, &dir, nautilus_core::UnixNanos::default())
+                .ok_or_else(|| anyhow::anyhow!("instr {instr_id}: a token is not listed"))?;
             // Wire OUR OWN receiver as the NT data-event channel so the REAL
             // DataClient path is exercised end to end (acceptance 4).
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
             set_data_event_sender(tx);
-            let freshness = FeedFreshness::new(cfg.staleness_threshold_slots);
+            let freshness = FeedFreshness::new(cfg.staleness_threshold_slots)?;
             let mut client = DeriverseDataClient::new(ClientId::from("DERIVERSE-SOAK"), cfg)?
                 .with_freshness(freshness.clone());
             client.connect().await?;
-            // Resolve the instrument id for instr 0 from the emitted set.
-            let mut instrument_id = None;
             while let Ok(ev) = rx.try_recv() {
                 if let DataEvent::Data(Data::Instrument(inst)) = ev {
                     use nautilus_model::instruments::Instrument as _;
                     println!("instrument: {}", inst.id());
-                    if instrument_id.is_none() {
-                        instrument_id = Some(inst.id());
-                    }
                 }
             }
-            // Prefer WSOL-USDC when present (instr 0's symbol per spec §1.8).
-            let target = nautilus_model::identifiers::InstrumentId::from("WSOL-USDC.DERIVERSE");
-            let id = if instr_id == 0 {
-                target
-            } else {
-                instrument_id.ok_or_else(|| anyhow::anyhow!("no instruments emitted"))?
-            };
             client.subscribe_quotes(SubscribeQuotes::new(
                 id,
                 Some(ClientId::from("DERIVERSE-SOAK")),
@@ -165,7 +164,7 @@ async fn main() -> anyhow::Result<()> {
             );
             println!("SOAK PASS");
         }
-        other => anyhow::bail!("unknown subcommand: {other} (version|account|soak)"),
+        other => unreachable!("{other}: not a subcommand CliArgs::parse admits"),
     }
     Ok(())
 }

@@ -92,7 +92,8 @@ pub struct DeriverseRpcClient {
 
 impl DeriverseRpcClient {
     /// `api_key`, when given, authenticates every request by header; the
-    /// URL is sent as given.
+    /// URL is sent as given. `Err` when `rpc_url` is not an absolute `http`
+    /// or `https` URL.
     pub fn new(
         rpc_url: String,
         program_id: String,
@@ -100,6 +101,7 @@ impl DeriverseRpcClient {
         timeout_secs: u64,
         api_key: Option<ApiKey>,
     ) -> anyhow::Result<Self> {
+        super::endpoint_host("rpc_url", &rpc_url, super::HTTP_SCHEMES)?;
         let mut headers = HashMap::new();
         headers.insert("Content-Type".to_string(), "application/json".to_string());
         let kept = vec![RETRY_AFTER_HEADER.to_string()];

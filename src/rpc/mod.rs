@@ -11,6 +11,46 @@ pub mod ws;
 pub use auth::{ApiKey, API_KEY_HEADER};
 pub use http::{decode_account_data, DeriverseRpcClient};
 
+use tokio_tungstenite::tungstenite::http::Uri;
+
+pub(crate) const HTTP_SCHEMES: [&str; 2] = ["http", "https"];
+pub(crate) const WS_SCHEMES: [&str; 2] = ["ws", "wss"];
+
+/// `<host>[:<port>]` of `url`, an absolute URL of one of `schemes`: the
+/// host only, since a URL's user, path and query may hold a credential.
+/// `Err` for any other value, naming `field` and nothing of the value: a
+/// key given where the URL goes parses as a host name, and the HTTP
+/// client's error for a URL it cannot use holds the URL. A value passes as
+/// the transports open it: `ws` and `wss` as typed (the websocket library
+/// matches them case-sensitively; `Uri` and the HTTP client read `http` and
+/// `https` in any case), a port that is a `u16` (any other reads as no
+/// port, and the scheme's default is opened), and a host that is not empty.
+pub(crate) fn endpoint_host(field: &str, url: &str, schemes: [&str; 2]) -> anyhow::Result<String> {
+    let host = || {
+        let uri = url.parse::<Uri>().ok()?;
+        if !schemes.contains(&uri.scheme_str()?) {
+            return None;
+        }
+        let authority = uri.authority()?;
+        let host = authority.host();
+        if host.is_empty() {
+            return None;
+        }
+        match authority.port_u16() {
+            Some(port) => Some(format!("{host}:{port}")),
+            None if authority.as_str().rsplit('@').next() == Some(host) => Some(host.to_string()),
+            None => None,
+        }
+    };
+    host().ok_or_else(|| {
+        anyhow::anyhow!(
+            "{field} is not an absolute {} or {} URL",
+            schemes[0],
+            schemes[1]
+        )
+    })
+}
+
 /// One entry of `getSignatureStatuses`.
 #[derive(Clone, Debug)]
 pub struct SignatureStatus {

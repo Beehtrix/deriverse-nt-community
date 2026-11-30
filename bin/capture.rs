@@ -17,7 +17,7 @@ use std::str::FromStr;
 use solana_pubkey::Pubkey;
 
 use nautilus_deriverse::common::consts::{INSTR_SNAPSHOT_LEN, PROGRAM_ID, PROGRAM_VERSION};
-use nautilus_deriverse::config::{CliArgs, DeriverseDataClientConfig};
+use nautilus_deriverse::config::{CliArgs, DeriverseDataClientConfig, Takes};
 use nautilus_deriverse::decode::instr::decode_instr_account;
 use nautilus_deriverse::decode::spot::spot_client_info;
 use nautilus_deriverse::rpc::SolanaRpc;
@@ -28,22 +28,19 @@ async fn main() -> anyhow::Result<()> {
     env_logger::init();
     let cli = CliArgs::parse(
         &std::env::args().collect::<Vec<_>>(),
-        &["--account", "--instr", "--out-dir"],
+        &[],
+        &[
+            ("--account", Takes::OneOf(&["instr", "spot-client-infos"])),
+            ("--instr", Takes::U32),
+            ("--out-dir", Takes::Text),
+        ],
         &[],
     )?;
-    anyhow::ensure!(
-        cli.subcommand().is_none(),
-        "drv-capture takes no subcommand"
-    );
     let account = cli.value("--account").unwrap_or("instr");
-    let instr_id: u32 = cli.value("--instr").unwrap_or("0").parse()?;
+    let instr_id = cli.u32("--instr").unwrap_or(0);
     let out_dir = cli
         .value("--out-dir")
         .unwrap_or("crates/adapters/deriverse/tests/fixtures");
-    anyhow::ensure!(
-        account == "instr" || account == "spot-client-infos",
-        "--account must be instr or spot-client-infos, got {account}"
-    );
     let cfg = DeriverseDataClientConfig::default().with_endpoint(&cli.endpoint());
     eprintln!("endpoints: {}", cfg.endpoints()?);
     let rpc = cfg.rpc_client()?;

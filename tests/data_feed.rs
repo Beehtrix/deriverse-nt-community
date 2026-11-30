@@ -4,6 +4,15 @@
 //!   runs again, whichever of `disconnect`, `stop` and `reset` ended it.
 //! - A socket the peer closes after the handshake is retried with a growing
 //!   delay.
+//! - A subscription held is not subscribed a second time.
+//! - A feed whose heartbeat is silent is reported degraded.
+//! - A subscription's first quote is a read made when it is made, after
+//!   `connect` and after `reset`; one made while disconnected is read at
+//!   `connect`; the read does not hold the socket's quotes back.
+//! - A socket that notifies nothing is reported degraded once two interval
+//!   reads contradict it, whatever agreed between them, until it notifies
+//!   or a new session begins. A read with no quote to compare against, and
+//!   one that fails, are no contradiction.
 
 mod common;
 
@@ -30,17 +39,30 @@ use nautilus_model::identifiers::{ClientId, InstrumentId};
 
 use nautilus_deriverse::common::enums::Commitment;
 use nautilus_deriverse::config::DeriverseDataClientConfig;
-use nautilus_deriverse::data::DeriverseDataClient;
+use nautilus_deriverse::data::{DeriverseDataClient, FeedFreshness};
 use nautilus_deriverse::rpc::ws::DeriverseRpcSubscriptionClient;
 use nautilus_deriverse::rpc::SolanaRpc;
 
-use common::{eventually, instr0_pubkey, instr_snapshot_with_tob, ScriptedRpc};
+use common::{eventually, instr0_pubkey, instr_snapshot_with_tob, Method, ScriptedRpc};
+
+/// `cond` holds within 10 s: five passes of the watchdog.
+async fn within_passes(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "not within 10 s: {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
 
 /// One accepted socket: its outbound frames and the server-side ids of its
 /// `accountSubscribe` requests.
 struct Peer {
     out: mpsc::UnboundedSender<Message>,
     account_subs: Vec<u64>,
+    slot_subs: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -107,6 +129,7 @@ impl PubsubServer {
                 *shared.newest.lock().expect("server lock") = Some(Peer {
                     out: out.clone(),
                     account_subs: Vec::new(),
+                    slot_subs: Vec::new(),
                 });
                 tokio::spawn(async move {
                     while let Some(frame) = out_rx.recv().await {
@@ -137,6 +160,9 @@ impl PubsubServer {
                         };
                         if method == "accountSubscribe" {
                             peer.account_subs.push(sub_id);
+                        }
+                        if method == "slotSubscribe" {
+                            peer.slot_subs.push(sub_id);
                         }
                         let reply =
                             json!({"jsonrpc": "2.0", "id": request["id"], "result": sub_id});
@@ -173,6 +199,27 @@ impl PubsubServer {
             .expect("server lock")
             .as_ref()
             .map_or(0, |p| p.account_subs.len())
+    }
+
+    /// Push one `slotNotification` per slot subscription of the newest
+    /// open socket; whether there was one.
+    fn notify_slot(&self, slot: u64) -> bool {
+        let newest = self.state.newest.lock().expect("server lock");
+        let Some(peer) = newest.as_ref().filter(|p| !p.slot_subs.is_empty()) else {
+            return false;
+        };
+        for sub_id in &peer.slot_subs {
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "method": "slotNotification",
+                "params": {
+                    "subscription": sub_id,
+                    "result": {"parent": slot - 1, "root": slot - 32, "slot": slot},
+                },
+            });
+            let _ = peer.out.send(Message::Text(frame.to_string().into()));
+        }
+        true
     }
 
     /// Push one `accountNotification` per account subscription of the
@@ -344,35 +391,17 @@ async fn reset_closes_the_socket_and_a_new_subscription_delivers() {
     assert_eq!((server.accepted(), server.open()), (2, 1));
 }
 
-/// The reconcile pass is waiting on its read of the instrument when `stop`
-/// ends the session. The read is then answered with a book no quote has
-/// shown: a pass that outlived the session would emit it.
-#[tokio::test]
-async fn a_reconcile_pass_waiting_on_a_read_emits_nothing_after_stop() {
-    let server = PubsubServer::serving().await;
-    let (tx, mut rx) = mpsc::unbounded_channel::<DataEvent>();
-    replace_data_event_sender(tx);
-    let rpc = Arc::new(ScriptedRpc::mainnet());
-    let config = DeriverseDataClientConfig {
-        ws_url: Some(server.url.clone()),
-        reconcile_interval_secs: 1,
-        ..DeriverseDataClientConfig::default()
-    };
-    let mut client = DeriverseDataClient::new(ClientId::from("DERIVERSE"), config)
-        .expect("data client")
-        .with_rpc(Arc::clone(&rpc) as Arc<dyn SolanaRpc>);
-    client.connect().await.expect("connect");
-    subscribe(&mut client);
-
-    rpc.hold_account_reads(true);
-    eventually(|| rpc.account_reads_waiting() == 1).await;
+/// `stop` ended the session while a read of the instrument waited for its
+/// answer. The read is then answered with a book no quote has shown: a task
+/// that outlived the session would emit it.
+async fn assert_a_waiting_read_emits_nothing_after_stop(
+    mut client: DeriverseDataClient,
+    mut rx: UnboundedReceiver<DataEvent>,
+    rpc: &ScriptedRpc,
+) {
     client.stop().expect("stop");
     while rx.try_recv().is_ok() {}
-    rpc.set_account(
-        &instr0_pubkey(),
-        &[FIRST_SLOT],
-        instr_snapshot_with_tob(BOOK_ONE.0, BOOK_ONE.1),
-    );
+    venue_shows(rpc, FIRST_SLOT, BOOK_ONE);
     rpc.hold_account_reads(false);
     tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -385,13 +414,46 @@ async fn a_reconcile_pass_waiting_on_a_read_emits_nothing_after_stop() {
     assert!(after_stop.is_empty(), "quotes after stop: {after_stop:?}");
 }
 
+/// The reconcile pass is waiting on its read of the instrument when `stop`
+/// ends the session.
+#[tokio::test]
+async fn a_reconcile_pass_waiting_on_a_read_emits_nothing_after_stop() {
+    let server = PubsubServer::serving().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, mut rx, _freshness) = watching(&server, &rpc, 1).await;
+    subscribe(&mut client);
+    // The subscription's first read is answered: the next is the interval's.
+    next_quote(&mut rx).await;
+
+    rpc.hold_account_reads(true);
+    within_passes("the interval's read waits", || {
+        rpc.account_reads_waiting() == 1
+    })
+    .await;
+    assert_a_waiting_read_emits_nothing_after_stop(client, rx, &rpc).await;
+}
+
+/// A subscription's first read is waiting when `stop` ends the session.
+#[tokio::test]
+async fn a_first_read_waiting_emits_nothing_after_stop() {
+    let server = PubsubServer::serving().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, rx, _freshness) = watching(&server, &rpc, 30).await;
+
+    rpc.hold_account_reads(true);
+    subscribe(&mut client);
+    within_passes("the first read waits", || rpc.account_reads_waiting() == 1).await;
+    assert_a_waiting_read_emits_nothing_after_stop(client, rx, &rpc).await;
+}
+
 /// Without a delay the actor reconnects as fast as the peer closes: hundreds
 /// of handshakes in this window. With a 250 ms first delay that doubles, the
 /// sockets open at 0, 250 and 750 ms.
 #[tokio::test]
 async fn a_socket_closed_after_the_handshake_is_retried_with_a_growing_delay() {
     let server = PubsubServer::closing_after_handshake().await;
-    let ws = DeriverseRpcSubscriptionClient::new(server.url.clone(), Commitment::Confirmed, None);
+    let ws = DeriverseRpcSubscriptionClient::new(server.url.clone(), Commitment::Confirmed, None)
+        .expect("client");
     let _slots = ws.slot_subscribe();
     ws.connect();
     tokio::time::sleep(Duration::from_millis(600)).await;
@@ -423,4 +485,387 @@ async fn every_websocket_handshake_carries_the_api_key() {
     let (_client, _rx) = connected(&keyless).await;
     eventually(|| keyless.accepted() == 1).await;
     assert_eq!(keyless.api_keys(), [None]);
+}
+
+/// The engine drops an instrument on `unsubscribe_quotes`, which this client
+/// does not implement, and forwards the next subscribe: a second drain and a
+/// second `accountSubscribe` on the one account, each cycle.
+#[tokio::test]
+async fn a_subscription_held_is_not_subscribed_again() {
+    let server = PubsubServer::serving().await;
+    let (mut client, mut rx) = connected(&server).await;
+    subscribe(&mut client);
+    assert_quote_arrives(&server, &mut rx, FIRST_SLOT, BOOK_ONE).await;
+
+    subscribe(&mut client);
+    subscribe(&mut client);
+    // A second request would be acknowledged within this wait.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(server.account_subscriptions(), 1);
+    assert_quote_arrives(&server, &mut rx, FIRST_SLOT + 100, BOOK_TWO).await;
+}
+
+/// The watchdog measured an instrument against the heartbeat and skipped
+/// while there was none: a socket that never came up, or carried no slot,
+/// left the feed reported healthy on the 30 s REST reconcile alone.
+#[tokio::test]
+async fn a_feed_whose_heartbeat_is_silent_is_degraded_until_it_beats_again() {
+    let server = PubsubServer::serving().await;
+    let (tx, _rx) = mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+    // 2 slots: silent after 1.2 s without a heartbeat.
+    let freshness = FeedFreshness::new(2).expect("threshold");
+    let config = DeriverseDataClientConfig {
+        ws_url: Some(server.url.clone()),
+        ..DeriverseDataClientConfig::default()
+    };
+    let mut client = DeriverseDataClient::new(ClientId::from("DERIVERSE"), config)
+        .expect("data client")
+        .with_rpc(Arc::new(ScriptedRpc::mainnet()))
+        .with_freshness(freshness.clone());
+    client.connect().await.expect("connect");
+    subscribe(&mut client);
+    assert!(!freshness.is_degraded(&spot()));
+
+    // The server sends no slot: degraded at the watchdog's next 2 s tick.
+    within_passes("degraded", || freshness.is_degraded(&spot())).await;
+
+    // The heartbeat resumes, at a slot that keeps rising.
+    let beating = tokio::spawn({
+        let state = Arc::clone(&server.state);
+        let server = PubsubServer {
+            url: server.url.clone(),
+            state,
+        };
+        async move {
+            let mut slot = FIRST_SLOT;
+            loop {
+                slot += 1;
+                server.notify_slot(slot);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    });
+    within_passes("recovered", || !freshness.is_degraded(&spot())).await;
+    beating.abort();
+}
+
+/// A data client over `server` and `rpc`, connected, whose reconcile reads
+/// every `interval_secs`; the receiver of its events and its freshness
+/// handle. The heartbeat is not these tests' subject: it is silent after
+/// 100 minutes.
+async fn watching(
+    server: &PubsubServer,
+    rpc: &Arc<ScriptedRpc>,
+    interval_secs: u64,
+) -> (
+    DeriverseDataClient,
+    UnboundedReceiver<DataEvent>,
+    FeedFreshness,
+) {
+    let (tx, rx) = mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+    let freshness = FeedFreshness::new(10_000).expect("threshold");
+    let config = DeriverseDataClientConfig {
+        ws_url: Some(server.url.clone()),
+        reconcile_interval_secs: interval_secs,
+        ..DeriverseDataClientConfig::default()
+    };
+    let mut client = DeriverseDataClient::new(ClientId::from("DERIVERSE"), config)
+        .expect("data client")
+        .with_rpc(Arc::clone(rpc) as Arc<dyn SolanaRpc>)
+        .with_freshness(freshness.clone());
+    client.connect().await.expect("connect");
+    (client, rx, freshness)
+}
+
+/// `watching` at a 1 s interval over a venue whose instrument shows
+/// `BOOK_ONE` at `FIRST_SLOT`, subscribed, once its first read is emitted.
+async fn watched(
+    server: &PubsubServer,
+) -> (
+    DeriverseDataClient,
+    UnboundedReceiver<DataEvent>,
+    Arc<ScriptedRpc>,
+    FeedFreshness,
+) {
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    venue_shows(&rpc, FIRST_SLOT, BOOK_ONE);
+    let (mut client, rx, freshness) = watching(server, &rpc, 1).await;
+    subscribe(&mut client);
+    within_passes("the first read", || {
+        freshness.last_slot(&spot()) == Some(FIRST_SLOT)
+    })
+    .await;
+    (client, rx, rpc, freshness)
+}
+
+/// The instrument is read at `slot` with `book` on top.
+fn venue_shows(rpc: &ScriptedRpc, slot: u64, book: (i64, i64)) {
+    rpc.set_account(
+        &instr0_pubkey(),
+        &[slot],
+        instr_snapshot_with_tob(book.0, book.1),
+    );
+}
+
+/// The REST reads of the instrument's account so far, answered or not.
+fn instrument_reads(rpc: &ScriptedRpc) -> usize {
+    let instrument = instr0_pubkey();
+    rpc.account_calls()
+        .iter()
+        .filter(|(pubkey, _)| *pubkey == instrument)
+        .count()
+}
+
+/// The next quote among `rx`'s events, within 10 s.
+async fn next_quote(rx: &mut UnboundedReceiver<DataEvent>) -> nautilus_model::data::QuoteTick {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let DataEvent::Data(Data::Quote(quote)) = rx.recv().await.expect("open channel") {
+                break quote;
+            }
+        }
+    })
+    .await
+    .expect("a quote within 10 s")
+}
+
+/// `connect` started the reconcile, whose first pass ran before a
+/// subscription was made: its first read came one `reconcile_interval_secs`
+/// (30 s) later, and on a book that did not change in that time it had no
+/// quote. After `reset` the last quote's prices and slot were still held:
+/// the first read agreed with them, and no quote was emitted.
+#[tokio::test]
+async fn a_subscription_is_read_when_it_is_made_after_connect_and_after_reset() {
+    let server = PubsubServer::serving().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, mut rx, freshness) = watching(&server, &rpc, 30).await;
+    // The reconcile's first pass is 30 s away and the server pushes no
+    // account: each quote is the read of a subscription just made.
+    subscribe(&mut client);
+    let first = next_quote(&mut rx).await;
+    assert_eq!(first.instrument_id, spot());
+
+    client.reset().expect("reset");
+    assert_eq!(
+        (
+            freshness.last_slot(&spot()),
+            freshness.last_tob(&spot()),
+            freshness.is_degraded(&spot())
+        ),
+        (None, None, false),
+        "reset leaves no per-instrument state"
+    );
+    client.connect().await.expect("connect again");
+    subscribe(&mut client);
+    let again = next_quote(&mut rx).await;
+    assert_eq!(
+        (again.bid_price, again.ask_price),
+        (first.bid_price, first.ask_price)
+    );
+}
+
+/// A REST read is a subscription's first or the interval's. `connect`
+/// reads each subscription held once, by its drain: the reconcile's first
+/// pass is one interval later.
+#[tokio::test]
+async fn a_reconnect_reads_each_held_subscription_once() {
+    let server = PubsubServer::serving().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, _rx, _freshness) = watching(&server, &rpc, 30).await;
+    let reads = || instrument_reads(&rpc);
+    assert_eq!(reads(), 0, "connect reads no instrument");
+    subscribe(&mut client);
+    within_passes("the subscription's read", || reads() == 1).await;
+
+    client.disconnect().await.expect("disconnect");
+    client.connect().await.expect("connect again");
+    within_passes("the held subscription's read", || reads() == 2).await;
+    // A pass of the reconcile at `connect` would have read by now.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(reads(), 2);
+}
+
+/// The socket acknowledges the subscription and notifies nothing, while the
+/// heartbeat beats and REST answers: the book's changes reach the client by
+/// the interval's reads alone. The feed is reported degraded at the second
+/// read that contradicts the socket, and healthy again at the socket's next
+/// notification.
+#[tokio::test]
+async fn a_socket_that_notifies_nothing_is_degraded_once_two_reads_contradict_it() {
+    let server = PubsubServer::serving().await;
+    let (_client, _rx, rpc, freshness) = watched(&server).await;
+
+    // The book changes before each read, and the server pushes no account.
+    let mut changes = 0;
+    within_passes("degraded", || {
+        if freshness.reconcile_divergence_count() == changes {
+            changes += 1;
+            let book = if changes % 2 == 1 { BOOK_TWO } else { BOOK_ONE };
+            venue_shows(&rpc, FIRST_SLOT + changes, book);
+        }
+        freshness.is_degraded(&spot())
+    })
+    .await;
+
+    // The reads fail from here: none can agree. A notification arrives.
+    rpc.set_account_info_failure(&instr0_pubkey(), true);
+    eventually(|| server.account_subscriptions() == 1).await;
+    server.notify_account(
+        FIRST_SLOT + 1_000,
+        &instr_snapshot_with_tob(BOOK_ONE.0, BOOK_ONE.1),
+    );
+    within_passes("recovered", || !freshness.is_degraded(&spot())).await;
+}
+
+/// After a read that diverged, the last quote is that read's own: the next
+/// read agreed with REST, not with the socket, and cleared the count. A top
+/// price that moved before every other read went 1, 0, 1 and a socket that
+/// delivered nothing was never reported. An agreeing read clears nothing,
+/// neither the count nor the flag.
+#[tokio::test]
+async fn a_read_that_agrees_says_nothing_about_the_socket() {
+    let server = PubsubServer::serving().await;
+    let (_client, _rx, rpc, freshness) = watched(&server).await;
+    let next_agreement = || {
+        let agreed = freshness.reconcile_agreement_count();
+        let freshness = freshness.clone();
+        async move {
+            within_passes("the next read agrees", || {
+                freshness.reconcile_agreement_count() > agreed
+            })
+            .await;
+        }
+    };
+
+    venue_shows(&rpc, FIRST_SLOT + 1, BOOK_TWO);
+    within_passes("a read diverges", || {
+        freshness.reconcile_divergence_count() == 1
+    })
+    .await;
+    next_agreement().await;
+    venue_shows(&rpc, FIRST_SLOT + 2, BOOK_ONE);
+    within_passes("degraded at the second contradiction", || {
+        freshness.is_degraded(&spot())
+    })
+    .await;
+
+    next_agreement().await;
+    // One pass of the watchdog at the least.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert!(freshness.is_degraded(&spot()));
+}
+
+/// A subscription whose first read failed has no quote when the interval's
+/// read comes: there is nothing for that read to diverge from. It took the
+/// divergence arm, and a healthy subscription started one contradiction
+/// from the report.
+#[tokio::test]
+async fn a_read_with_no_quote_to_compare_against_is_no_contradiction() {
+    let server = PubsubServer::serving().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    venue_shows(&rpc, FIRST_SLOT, BOOK_ONE);
+    rpc.set_account_info_failure(&instr0_pubkey(), true);
+    let (mut client, mut rx, freshness) = watching(&server, &rpc, 1).await;
+    subscribe(&mut client);
+    within_passes("the first read fails", || instrument_reads(&rpc) >= 1).await;
+
+    // The interval's read is the first to answer: its quote is the first.
+    rpc.set_account_info_failure(&instr0_pubkey(), false);
+    next_quote(&mut rx).await;
+    assert_eq!(freshness.reconcile_divergence_count(), 0);
+
+    // One contradiction: with the first counted, this is the second.
+    venue_shows(&rpc, FIRST_SLOT + 1, BOOK_TWO);
+    within_passes("a read diverges", || {
+        freshness.reconcile_divergence_count() == 1
+    })
+    .await;
+    // One pass of the watchdog at the least.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert!(!freshness.is_degraded(&spot()));
+}
+
+/// The count is the socket's: a session that begins on a new socket begins
+/// at none. It carried over `disconnect` and `connect`, and a quiet book
+/// stayed reported on the new socket until it changed.
+#[tokio::test]
+async fn a_new_session_inherits_no_contradiction() {
+    let server = PubsubServer::serving().await;
+    let (mut client, _rx, rpc, freshness) = watched(&server).await;
+    let mut changes = 0;
+    within_passes("degraded", || {
+        if freshness.reconcile_divergence_count() == changes {
+            changes += 1;
+            let book = if changes % 2 == 1 { BOOK_TWO } else { BOOK_ONE };
+            venue_shows(&rpc, FIRST_SLOT + changes, book);
+        }
+        freshness.is_degraded(&spot())
+    })
+    .await;
+
+    // The book is quiet from here, and the new socket pushes no account.
+    client.disconnect().await.expect("disconnect");
+    client.connect().await.expect("connect again");
+    within_passes("healthy on the new socket", || {
+        !freshness.is_degraded(&spot())
+    })
+    .await;
+}
+
+/// The drain awaited the first read before it polled its queue: on an RPC
+/// that answers late (15 s a send, up to three sends) the socket's quotes
+/// were held back, then emitted in a burst.
+#[tokio::test]
+async fn a_first_read_that_does_not_answer_holds_no_quote_of_the_socket_back() {
+    let server = PubsubServer::serving().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, mut rx, _freshness) = watching(&server, &rpc, 30).await;
+
+    rpc.hold_account_reads(true);
+    subscribe(&mut client);
+    within_passes("the first read waits", || rpc.account_reads_waiting() >= 1).await;
+    assert_quote_arrives(&server, &mut rx, FIRST_SLOT, BOOK_ONE).await;
+    rpc.hold_account_reads(false);
+}
+
+/// A subscription made while the client is disconnected is held: it read
+/// REST and emitted a quote outside any session, then got a second drain
+/// and a second read at `connect`.
+#[tokio::test]
+async fn a_subscription_made_while_disconnected_is_read_at_connect() {
+    let server = PubsubServer::serving().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, mut rx, _freshness) = watching(&server, &rpc, 30).await;
+    let reads = || instrument_reads(&rpc);
+
+    client.disconnect().await.expect("disconnect");
+    subscribe(&mut client);
+    // A read made outside the session would have been made by now.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(reads(), 0, "read while disconnected");
+
+    client.connect().await.expect("connect again");
+    next_quote(&mut rx).await;
+    // A second drain's read would have been made by now.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(reads(), 1);
+}
+
+/// The book is quiet and the socket pushes nothing; the interval's reads
+/// fail. Neither is a sign of a socket that does not serve.
+#[tokio::test]
+async fn reads_that_fail_on_a_quiet_book_leave_the_feed_healthy() {
+    let server = PubsubServer::serving().await;
+    let (_client, _rx, rpc, freshness) = watched(&server).await;
+
+    let reads = || rpc.calls(Method::GetAccountInfo);
+    rpc.set_account_info_failure(&instr0_pubkey(), true);
+    let before = reads();
+    within_passes("three reads failed", || reads() >= before + 3).await;
+    // One pass of the watchdog at the least.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert!(!freshness.is_degraded(&spot()));
+    assert_eq!(freshness.reconcile_divergence_count(), 0);
 }

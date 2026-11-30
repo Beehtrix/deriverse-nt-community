@@ -23,7 +23,7 @@ use ed25519_dalek::SigningKey;
 use solana_pubkey::Pubkey;
 
 use nautilus_deriverse::common::consts::{TOKEN_PROGRAM, USDC_MINT};
-use nautilus_deriverse::config::{CliArgs, DeriverseExecClientConfig};
+use nautilus_deriverse::config::{CliArgs, DeriverseExecClientConfig, Takes};
 use nautilus_deriverse::rpc::{DeriverseRpcClient, SolanaRpc};
 use nautilus_deriverse::tx::accounts::{associated_token_address, resolve_directory, VenueContext};
 use nautilus_deriverse::tx::build::{DepositArgs, TxBuilder};
@@ -59,10 +59,11 @@ async fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let cli = CliArgs::parse(
         &std::env::args().collect::<Vec<_>>(),
-        &["--keypair", "--usdc"],
+        &["keygen", "check", "init-deposit"],
+        &[("--keypair", Takes::Text), ("--usdc", Takes::Number)],
         &[],
     )?;
-    let cmd = cli.subcommand().unwrap_or_default();
+    let cmd = cli.subcommand();
     let keypair_path = cli.required("--keypair")?;
     let cfg = DeriverseExecClientConfig {
         keypair_path: Some(keypair_path.into()),
@@ -124,7 +125,9 @@ async fn main() -> anyhow::Result<()> {
             );
         }
         "init-deposit" => {
-            let usdc_amount: f64 = cli.required("--usdc")?.parse()?;
+            let usdc_amount = cli
+                .f64("--usdc")
+                .ok_or_else(|| anyhow::anyhow!("missing required --usdc <value>"))?;
             anyhow::ensure!(
                 usdc_amount > 0.0 && usdc_amount <= 11.0,
                 "M1a budget cap: 0 < usdc <= 11"
@@ -204,7 +207,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        other => anyhow::bail!("unknown subcommand: {other} (keygen|check|init-deposit)"),
+        other => unreachable!("{other}: not a subcommand CliArgs::parse admits"),
     }
     Ok(())
 }

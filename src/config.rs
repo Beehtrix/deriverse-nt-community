@@ -10,14 +10,12 @@
 
 use std::path::PathBuf;
 
-use tokio_tungstenite::tungstenite::http::Uri;
-
 use crate::common::consts::{
     DEFAULT_RPC_HTTP_URL, DEFAULT_RPC_WS_URL, PROGRAM_ID, PROGRAM_VERSION,
 };
 use crate::common::enums::Commitment;
 use crate::rpc::ws::DeriverseRpcSubscriptionClient;
-use crate::rpc::{ApiKey, DeriverseRpcClient};
+use crate::rpc::{endpoint_host, ApiKey, DeriverseRpcClient, HTTP_SCHEMES, WS_SCHEMES};
 
 /// The endpoint flags, taken by every bin: `--rpc-url <url>`, `--ws-url
 /// <url>`, `--api-key-file <path>`. An absent flag leaves the config's value.
@@ -30,37 +28,80 @@ pub struct EndpointArgs {
 
 const ENDPOINT_FLAGS: [&str; 3] = ["--rpc-url", "--ws-url", "--api-key-file"];
 
+/// What a value flag takes. A value that is not that is refused when the
+/// line is parsed, and is not echoed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Takes {
+    /// Text that is not empty.
+    Text,
+    /// One of these words.
+    OneOf(&'static [&'static str]),
+    U32,
+    U64,
+    I64,
+    /// A finite number.
+    Number,
+}
+
+impl Takes {
+    fn check(self, flag: &str, value: &str) -> anyhow::Result<()> {
+        let (ok, needs) = match self {
+            Self::Text => (!value.is_empty(), "a value".to_string()),
+            Self::OneOf(words) => (
+                words.contains(&value),
+                format!("one of {}", words.join("|")),
+            ),
+            Self::U32 => (value.parse::<u32>().is_ok(), "a whole number".to_string()),
+            Self::U64 => (value.parse::<u64>().is_ok(), "a whole number".to_string()),
+            Self::I64 => (value.parse::<i64>().is_ok(), "an integer".to_string()),
+            Self::Number => (
+                value.parse::<f64>().is_ok_and(f64::is_finite),
+                "a finite number".to_string(),
+            ),
+        };
+        anyhow::ensure!(ok, "{flag} needs {needs}");
+        Ok(())
+    }
+}
+
 /// A bin's command line: `<bin> [<subcommand>] [--flag <value>]… [--switch]…`.
 /// Every argument is read or the line is refused: no flag falls back to its
 /// default because of how it was written.
 #[derive(Debug)]
 pub struct CliArgs {
-    subcommand: Option<String>,
-    values: Vec<(&'static str, Option<String>)>,
+    subcommand: Option<&'static str>,
+    values: Vec<(&'static str, Takes, Option<String>)>,
     switches: Vec<(&'static str, bool)>,
 }
 
 impl CliArgs {
-    /// `argv` as the process got it. `values` names the bin's flags that
-    /// take a value, beside the endpoint flags; `switches` the ones that
-    /// take none. The subcommand is the first argument, when it is not a
-    /// flag. `Err` on:
+    /// `argv` as the process got it. `subcommands` names the bin's
+    /// subcommands (none: the bin takes none); `values` its flags that take
+    /// a value, beside the endpoint flags, and what each takes; `switches`
+    /// the ones that take none. `Err` on:
+    /// - a first argument that is not one of `subcommands`, or none when
+    ///   the bin has them;
     /// - `--flag=value`, for a flag of either kind;
     /// - a flag the bin does not take;
     /// - a value flag without a value (it is the last argument or is
-    ///   followed by another flag), and a flag given more than once;
-    /// - any other argument. It is named by its position, not echoed.
+    ///   followed by another flag), with a value it does not take, or given
+    ///   more than once;
+    /// - any other argument.
+    ///
+    /// An argument that is not read is named by its position, not echoed.
     pub fn parse(
         argv: &[String],
-        values: &[&'static str],
+        subcommands: &[&'static str],
+        values: &[(&'static str, Takes)],
         switches: &[&'static str],
     ) -> anyhow::Result<Self> {
         let mut cli = Self {
             subcommand: None,
             values: ENDPOINT_FLAGS
                 .iter()
-                .chain(values)
-                .map(|name| (*name, None))
+                .map(|name| (*name, Takes::Text))
+                .chain(values.iter().copied())
+                .map(|(name, takes)| (name, takes, None))
                 .collect(),
             switches: switches.iter().map(|name| (*name, false)).collect(),
         };
@@ -68,10 +109,16 @@ impl CliArgs {
         while let Some((at, arg)) = args.next() {
             if !arg.starts_with("--") {
                 anyhow::ensure!(
-                    at == 1,
+                    at == 1 && !subcommands.is_empty(),
                     "argument {at} is neither the subcommand, a flag nor a flag's value"
                 );
-                cli.subcommand = Some(arg.clone());
+                let known = subcommands.iter().find(|s| **s == arg).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "argument 1 is not a subcommand of this tool ({})",
+                        subcommands.join("|")
+                    )
+                })?;
+                cli.subcommand = Some(known);
                 continue;
             }
             let (name, joined) = match arg.split_once('=') {
@@ -82,40 +129,87 @@ impl CliArgs {
                 anyhow::ensure!(!joined, "{name} takes no value");
                 anyhow::ensure!(!*given, "{name} is given more than once");
                 *given = true;
-            } else if let Some((_, value)) = cli.values.iter_mut().find(|(n, _)| *n == name) {
+            } else if let Some((_, takes, value)) =
+                cli.values.iter_mut().find(|(n, _, _)| *n == name)
+            {
                 anyhow::ensure!(!joined, "{name}=<value> is not read: write {name} <value>");
                 anyhow::ensure!(value.is_none(), "{name} is given more than once");
                 match args.next() {
-                    Some((_, v)) if !v.starts_with("--") => *value = Some(v.clone()),
+                    Some((_, v)) if !v.starts_with("--") => {
+                        takes.check(name, v)?;
+                        *value = Some(v.clone());
+                    }
                     _ => anyhow::bail!("{name} needs a value"),
                 }
             } else {
                 anyhow::bail!("{name} is not a flag of this tool");
             }
         }
+        anyhow::ensure!(
+            subcommands.is_empty() || cli.subcommand.is_some(),
+            "a subcommand is required ({})",
+            subcommands.join("|")
+        );
         Ok(cli)
     }
 
+    /// The subcommand given. Panics for a bin that declared none.
     #[must_use]
-    pub fn subcommand(&self) -> Option<&str> {
-        self.subcommand.as_deref()
+    pub fn subcommand(&self) -> &'static str {
+        self.subcommand
+            .expect("the bin declares no subcommand to read")
     }
 
-    /// The value of `flag`, when it was given. Panics on a flag `parse` was
-    /// not told of: it would read as absent on every command line.
-    #[must_use]
-    pub fn value(&self, flag: &str) -> Option<&str> {
-        let (_, value) = self
+    /// `flag`'s declaration and value. Panics on a flag `parse` was not told
+    /// of: it would read as absent on every command line.
+    fn slot(&self, flag: &str) -> (Takes, Option<&str>) {
+        let (_, takes, value) = self
             .values
             .iter()
-            .find(|(name, _)| *name == flag)
+            .find(|(name, _, _)| *name == flag)
             .unwrap_or_else(|| panic!("{flag} is not declared a value flag"));
-        value.as_deref()
+        (*takes, value.as_deref())
+    }
+
+    /// The value of `flag` as given, when it was given.
+    #[must_use]
+    pub fn value(&self, flag: &str) -> Option<&str> {
+        self.slot(flag).1
     }
 
     pub fn required(&self, flag: &str) -> anyhow::Result<&str> {
         self.value(flag)
             .ok_or_else(|| anyhow::anyhow!("missing required {flag} <value>"))
+    }
+
+    /// The value of `flag`, declared `declared`, when it was given.
+    fn number<T: std::str::FromStr>(&self, flag: &str, declared: Takes) -> Option<T> {
+        let (takes, value) = self.slot(flag);
+        assert!(takes == declared, "{flag} is not declared {declared:?}");
+        value.map(|v| {
+            v.parse()
+                .unwrap_or_else(|_| unreachable!("{flag} was checked when the line was parsed"))
+        })
+    }
+
+    #[must_use]
+    pub fn u32(&self, flag: &str) -> Option<u32> {
+        self.number(flag, Takes::U32)
+    }
+
+    #[must_use]
+    pub fn u64(&self, flag: &str) -> Option<u64> {
+        self.number(flag, Takes::U64)
+    }
+
+    #[must_use]
+    pub fn i64(&self, flag: &str) -> Option<i64> {
+        self.number(flag, Takes::I64)
+    }
+
+    #[must_use]
+    pub fn f64(&self, flag: &str) -> Option<f64> {
+        self.number(flag, Takes::Number)
     }
 
     /// Whether the switch `flag` was given. Panics as `value` does.
@@ -160,33 +254,6 @@ fn endpoint_key_path<'a>(
 /// The key in the file at `key_path`, when the endpoint has one.
 fn load_api_key(key_path: Option<&PathBuf>) -> anyhow::Result<Option<ApiKey>> {
     key_path.map(|path| ApiKey::load(path)).transpose()
-}
-
-const HTTP_SCHEMES: [&str; 2] = ["http", "https"];
-const WS_SCHEMES: [&str; 2] = ["ws", "wss"];
-
-/// `<host>[:<port>]` of `url`, an absolute URL of one of `schemes`: the
-/// host only, since a URL's user, path and query may hold a credential.
-/// `Err` for any other value, naming `field` and nothing of the value: a
-/// key given where the URL goes parses as a host name, and the HTTP
-/// client's error for a URL it cannot use holds the URL.
-fn endpoint_host(field: &str, url: &str, schemes: [&str; 2]) -> anyhow::Result<String> {
-    let uri = url.parse::<Uri>().ok().filter(|uri| {
-        uri.scheme_str()
-            .is_some_and(|scheme| schemes.iter().any(|s| scheme.eq_ignore_ascii_case(s)))
-    });
-    match uri
-        .as_ref()
-        .and_then(|uri| Some((uri.host()?, uri.port_u16())))
-    {
-        Some((host, Some(port))) => Ok(format!("{host}:{port}")),
-        Some((host, None)) => Ok(host.to_string()),
-        None => anyhow::bail!(
-            "{field} is not an absolute {} or {} URL",
-            schemes[0],
-            schemes[1]
-        ),
-    }
 }
 
 /// `<host> (api key)` or `<host> (no api key)`.
@@ -266,10 +333,8 @@ impl DeriverseDataClientConfig {
     /// of `api_key_path` when `rpc_url` is set. `Err` when `rpc_url` is not
     /// an absolute `http` or `https` URL.
     pub fn rpc_client(&self) -> anyhow::Result<DeriverseRpcClient> {
-        let url = self.effective_rpc_url();
-        endpoint_host("rpc_url", &url, HTTP_SCHEMES)?;
         DeriverseRpcClient::new(
-            url,
+            self.effective_rpc_url(),
             self.effective_program_id(),
             self.commitment,
             self.http_timeout_secs,
@@ -281,13 +346,11 @@ impl DeriverseDataClientConfig {
     /// key of `api_key_path` when `ws_url` is set. `Err` when `ws_url` is
     /// not an absolute `ws` or `wss` URL.
     pub fn subscription_client(&self) -> anyhow::Result<DeriverseRpcSubscriptionClient> {
-        let url = self.effective_ws_url();
-        endpoint_host("ws_url", &url, WS_SCHEMES)?;
-        Ok(DeriverseRpcSubscriptionClient::new(
-            url,
+        DeriverseRpcSubscriptionClient::new(
+            self.effective_ws_url(),
             self.commitment,
             load_api_key(self.ws_key_path()?)?,
-        ))
+        )
     }
 
     #[must_use]
@@ -391,10 +454,8 @@ impl DeriverseExecClientConfig {
             "DeriverseExecClientConfig.commitment is processed: execution reads at confirmed \
              or finalized"
         );
-        let url = self.effective_rpc_url();
-        endpoint_host("rpc_url", &url, HTTP_SCHEMES)?;
         DeriverseRpcClient::new(
-            url,
+            self.effective_rpc_url(),
             self.effective_program_id(),
             self.commitment,
             self.http_timeout_secs,
@@ -435,11 +496,19 @@ impl DeriverseExecClientConfig {
 mod tests {
     use super::*;
 
-    /// The command line of a bin that takes `--minutes <n>`, `--offset-pct
-    /// <pct>` and the switch `--ioc`.
+    const VALUES: &[(&str, Takes)] = &[
+        ("--minutes", Takes::U64),
+        ("--offset-pct", Takes::Number),
+        ("--order-id", Takes::I64),
+        ("--side", Takes::OneOf(&["bid", "ask"])),
+        ("--out-dir", Takes::Text),
+    ];
+
+    /// The command line of a bin with the subcommands `soak` and `version`,
+    /// the value flags of `VALUES` and the switch `--ioc`.
     fn cli(args: &[&str]) -> anyhow::Result<CliArgs> {
         let argv: Vec<String> = args.iter().map(ToString::to_string).collect();
-        CliArgs::parse(&argv, &["--minutes", "--offset-pct"], &["--ioc"])
+        CliArgs::parse(&argv, &["soak", "version"], VALUES, &["--ioc"])
     }
 
     #[test]
@@ -454,17 +523,94 @@ mod tests {
             "-5",
         ])
         .expect("parses");
-        assert_eq!(line.subcommand(), Some("soak"));
+        assert_eq!(line.subcommand(), "soak");
         assert_eq!(line.value("--minutes"), Some("2"));
+        assert_eq!(line.u64("--minutes"), Some(2));
         assert_eq!(line.required("--offset-pct").expect("given"), "-5");
+        assert_eq!(line.f64("--offset-pct"), Some(-5.0));
         assert!(line.switch("--ioc"));
 
-        let bare = cli(&["drv-probe", "--minutes", "2"]).expect("parses");
-        assert_eq!(bare.subcommand(), None);
-        assert_eq!(bare.value("--offset-pct"), None);
+        let bare = cli(&["drv-probe", "version"]).expect("parses");
+        assert_eq!(bare.subcommand(), "version");
+        assert_eq!(
+            (bare.value("--offset-pct"), bare.f64("--offset-pct")),
+            (None, None)
+        );
+        assert_eq!(bare.i64("--order-id"), None);
         assert!(!bare.switch("--ioc"));
         let err = bare.required("--offset-pct").expect_err("absent");
         assert_eq!(err.to_string(), "missing required --offset-pct <value>");
+    }
+
+    /// A line without its subcommand ran the default one (`drv-probe
+    /// --minutes 2` ran `version`), and a first argument that is not one
+    /// was echoed. Neither is read.
+    #[test]
+    fn the_subcommand_is_one_the_bin_declares() {
+        for (args, says) in [
+            (&["drv"][..], "a subcommand is required (soak|version)"),
+            (
+                &["drv", "--minutes", "2"],
+                "a subcommand is required (soak|version)",
+            ),
+            (
+                &["drv", "sk-SECRET", "--minutes", "2"],
+                "argument 1 is not a subcommand of this tool (soak|version)",
+            ),
+        ] {
+            let err = cli(args).expect_err("refused").to_string();
+            assert_eq!(err, says, "{args:?}");
+        }
+        // A bin without subcommands takes no first word.
+        let argv: Vec<String> = ["drv", "soak"].iter().map(ToString::to_string).collect();
+        let err = CliArgs::parse(&argv, &[], VALUES, &[]).expect_err("refused");
+        assert_eq!(
+            err.to_string(),
+            "argument 1 is neither the subcommand, a flag nor a flag's value"
+        );
+    }
+
+    /// A value is checked when the line is parsed, before the bin's first
+    /// read: `--offset-pct NaN` priced an ask at 0, and `--out-dir ""` was
+    /// a directory.
+    #[test]
+    fn a_value_a_flag_does_not_take_is_an_error_and_is_not_echoed() {
+        for (flag, values, says) in [
+            (
+                "--offset-pct",
+                &["NaN", "inf", "-inf", "1e999", "sk-SECRET", ""][..],
+                "--offset-pct needs a finite number",
+            ),
+            (
+                "--minutes",
+                &["2.5", "-1", "18446744073709551616", "sk-SECRET"],
+                "--minutes needs a whole number",
+            ),
+            (
+                "--order-id",
+                &["7.0", "9223372036854775808", "sk-SECRET"],
+                "--order-id needs an integer",
+            ),
+            (
+                "--side",
+                &["BID", "sk-SECRET", ""],
+                "--side needs one of bid|ask",
+            ),
+            ("--out-dir", &[""], "--out-dir needs a value"),
+            ("--rpc-url", &[""], "--rpc-url needs a value"),
+        ] {
+            for value in values {
+                let err = cli(&["drv", "soak", flag, value])
+                    .expect_err("refused")
+                    .to_string();
+                assert_eq!(err, says, "{flag} {value:?}");
+            }
+        }
+        let line = cli(&["drv", "soak", "--order-id", "-7", "--side", "ask"]).expect("parses");
+        assert_eq!(
+            (line.i64("--order-id"), line.value("--side")),
+            (Some(-7), Some("ask"))
+        );
     }
 
     /// Each of these was read as nothing, and the run went on with a
@@ -516,13 +662,19 @@ mod tests {
     #[test]
     #[should_panic(expected = "--qty is not declared a value flag")]
     fn reading_a_value_flag_the_bin_did_not_declare_panics() {
-        let _ = cli(&["drv"]).expect("parses").value("--qty");
+        let _ = cli(&["drv", "soak"]).expect("parses").value("--qty");
+    }
+
+    #[test]
+    #[should_panic(expected = "--offset-pct is not declared U64")]
+    fn reading_a_number_as_another_kind_than_declared_panics() {
+        let _ = cli(&["drv", "soak"]).expect("parses").u64("--offset-pct");
     }
 
     #[test]
     #[should_panic(expected = "--flatten is not declared a switch")]
     fn reading_a_switch_the_bin_did_not_declare_panics() {
-        let _ = cli(&["drv"]).expect("parses").switch("--flatten");
+        let _ = cli(&["drv", "soak"]).expect("parses").switch("--flatten");
     }
 
     #[test]
@@ -814,14 +966,73 @@ mod tests {
         };
         assert!(crossed.rpc_client().is_err());
         assert!(crossed.subscription_client().is_err());
+    }
+
+    /// A URL passes as the transports open it. The websocket library
+    /// matches the scheme as typed, so `WSS://h` retried for ever; a port
+    /// past 65535 reads as no port, so `wss://h:99999` opened 443; a URL
+    /// without a host (`wss://:8900`) was retried for ever.
+    #[test]
+    fn a_url_the_transport_would_open_otherwise_is_refused() {
+        // `http` and `https` are read in any case, by `Uri` and by the HTTP
+        // client; `ws` and `wss` are not.
         let upper = DeriverseDataClientConfig {
             rpc_url: Some("HTTPS://rpc.example:8899".to_string()),
+            ws_url: Some("WSS://rpc.example:8900".to_string()),
             ..Default::default()
         };
-        assert!(upper
-            .endpoints()
-            .expect("an upper-case scheme")
-            .starts_with("rpc rpc.example:8899 "));
+        upper.rpc_client().expect("an upper-case http scheme");
+        assert!(upper.subscription_client().is_err());
+        assert!(upper.endpoints().is_err());
+        for (rpc, ws) in [
+            ("https://rpc.example:99999", "wss://rpc.example:99999"),
+            ("https://rpc.example:", "wss://rpc.example:"),
+            ("https://u:pw@rpc.example:99999", "wss://u@rpc.example:x"),
+            ("https://:8899", "wss://:8900"),
+        ] {
+            let config = DeriverseDataClientConfig {
+                rpc_url: Some(rpc.to_string()),
+                ws_url: Some(ws.to_string()),
+                ..Default::default()
+            };
+            assert!(config.endpoints().is_err(), "{rpc}");
+            assert!(config.rpc_client().is_err(), "{rpc}");
+            assert!(config.subscription_client().is_err(), "{ws}");
+        }
+        let config = DeriverseDataClientConfig {
+            rpc_url: Some("https://user:pw-SECRET@rpc.example/v1?t=q".to_string()),
+            ws_url: Some("ws://[::1]:8900".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.endpoints().expect("a host without a port, and IPv6"),
+            "rpc rpc.example (no api key), ws [::1]:8900 (no api key)"
+        );
+        config.rpc_client().expect("http client");
+        config.subscription_client().expect("websocket client");
+    }
+
+    /// The two transport constructors are public: the rule is theirs.
+    #[test]
+    fn a_transport_built_without_a_config_checks_its_url() {
+        for value in ["sk_live_abc123", "foo://SECRET123", "/v1/sk_live_abc123"] {
+            let http = DeriverseRpcClient::new(
+                value.to_string(),
+                PROGRAM_ID.to_string(),
+                Commitment::Confirmed,
+                15,
+                None,
+            )
+            .map(|_| ());
+            let ws =
+                DeriverseRpcSubscriptionClient::new(value.to_string(), Commitment::Confirmed, None)
+                    .map(|_| ());
+            for (field, refused) in [("rpc_url", http), ("ws_url", ws)] {
+                let err = refused.expect_err("no transport").to_string();
+                assert!(err.starts_with(field), "{value}: {err}");
+                assert!(!err.contains(value), "{value}: {err}");
+            }
+        }
     }
 
     #[test]

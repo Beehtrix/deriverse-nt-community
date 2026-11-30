@@ -1,9 +1,8 @@
 //! Live PUBLIC-read probes — `#[ignore]`d so the suite stays hermetic.
 //! Run manually: `cargo test --test live_probe -- --ignored --nocapture`
 //!
-//! TLS gate (spec §2.1): prove the WORKSPACE's own rustls stack
-//! (tokio-tungstenite 0.28, rustls-tls-webpki-roots) handshakes against
-//! both endpoints BEFORE the crate's dep set is considered locked. Zero
+//! TLS gate (spec §2.1): this crate's rustls stack (tokio-tungstenite 0.28,
+//! rustls-tls-webpki-roots) handshakes against both endpoints. Zero
 //! credentials, zero writes.
 
 use futures_util::{SinkExt, StreamExt};
