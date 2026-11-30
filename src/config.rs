@@ -74,6 +74,7 @@ impl Default for DeriverseDataClientConfig {
             commitment: Commitment::Confirmed,
             http_timeout_secs: 15,
             reconcile_interval_secs: 30,
+            // About 10.7 s at the 214 ms slot measured 2026-11-30.
             staleness_threshold_slots: 50,
         }
     }
@@ -184,8 +185,16 @@ impl DeriverseExecClientConfig {
     }
 
     /// The HTTP client of this config's endpoint, authenticated by the key
-    /// of `api_key_path` when set.
+    /// of `api_key_path` when set. `Err` at `Commitment::Processed`: the
+    /// expiry proof (spec Invariant 5) reads the block height at this
+    /// commitment and holds on a finalized bank, and the node refuses
+    /// `getTransaction` below `confirmed`.
     pub fn rpc_client(&self) -> anyhow::Result<DeriverseRpcClient> {
+        anyhow::ensure!(
+            self.commitment != Commitment::Processed,
+            "DeriverseExecClientConfig.commitment is processed: execution reads at confirmed \
+             or finalized"
+        );
         DeriverseRpcClient::new(
             self.effective_rpc_url(),
             self.effective_program_id(),
@@ -294,6 +303,38 @@ mod tests {
                 .to_string();
             assert!(err.ends_with("needs a value"), "{err}");
         }
+    }
+
+    /// The expiry proof reads the block height at this commitment, and it
+    /// is a proof only on a finalized bank; the node also refuses
+    /// `getTransaction` at `processed`. The data feed is a latency hint and
+    /// may read there.
+    #[test]
+    fn the_exec_config_builds_no_client_at_processed() {
+        for (commitment, builds) in [
+            (Commitment::Processed, false),
+            (Commitment::Confirmed, true),
+            (Commitment::Finalized, true),
+        ] {
+            let exec = DeriverseExecClientConfig {
+                commitment,
+                ..Default::default()
+            };
+            assert_eq!(exec.rpc_client().is_ok(), builds, "{commitment:?}");
+        }
+        let err = DeriverseExecClientConfig {
+            commitment: Commitment::Processed,
+            ..Default::default()
+        }
+        .rpc_client()
+        .map(|_| ())
+        .expect_err("processed");
+        assert!(err.to_string().contains("processed"), "{err}");
+        let data = DeriverseDataClientConfig {
+            commitment: Commitment::Processed,
+            ..Default::default()
+        };
+        assert!(data.rpc_client().is_ok());
     }
 
     #[test]

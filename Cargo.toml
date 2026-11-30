@@ -68,8 +68,8 @@ solana-pubkey = { version = "3.0.0", features = ["curve25519", "std"] }
 ed25519-dalek = "2.2.0"
 bs58 = "0.5"
 base64 = "0.22"
-# accountSubscribe / getAccountInfo use base64+zstd (spec §2.1; ~0.45 MB/frame
-# vs ~1.03 MB plain base64 — feasibility §7).
+# accountSubscribe / getAccountInfo use base64+zstd (spec §2.1). An
+# instrument account is 2,344 bytes.
 zstd = "0.13"
 # Keypair generation in bin/setup.rs keygen (OS entropy; no rand stack).
 getrandom = "0.2"

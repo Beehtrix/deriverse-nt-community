@@ -215,10 +215,21 @@ impl<R: SolanaRpc + ?Sized> BlockhashCache<R> {
 
 /// Slot margin the expiry proof requires between the height-proving node's
 /// bank slot (slot_A, from `getEpochInfo.absoluteSlot`) and the searched
-/// status node's `context.slot`. Residual assumption (spec Invariant 5): a
-/// node at bank slot ≥ slot_A + this margin has rooted every block ≤ lvbh —
-/// holds unless cluster rooting stalls; 512 slots (~3.5 min) absorbs
-/// rooted-vs-bank lag between nodes.
+/// status node's `context.slot`. Residual assumption (spec Invariant 5): the
+/// answering node, at processed slot ≥ slot_A + this margin, has itself
+/// rooted through slot_A.
+///
+/// The execution client reads at `confirmed` or `finalized`, which are one
+/// level with the root (agave v4.4.2 `core/src/commitment_service.rs:184-205`;
+/// the root is the highest finalized block, `votor/src/event_handler.rs:927-990`).
+/// So the height proof is read on a finalized bank: every block ≤ lvbh is
+/// final when slot_A is recorded, and the searched read finds a rooted
+/// transaction (`rpc/src/rpc.rs:1687-1750`).
+///
+/// A node's root trails its tip by 1 to 2 slots (measured 2026-11-30, two
+/// endpoints). 512 slots is about 110 s at that day's 214 ms slot. It is a
+/// count of slots, not a time: the property is a node's progress past a
+/// finalization.
 pub const ROOTING_MARGIN_SLOTS: u64 = 512;
 
 pub struct TxSender<R: SolanaRpc + ?Sized> {

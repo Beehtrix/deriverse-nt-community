@@ -34,8 +34,8 @@ pub const PRICE_PRECISION: u8 = DF.ilog10() as u8;
 /// `InstrAccountHeaderModel.LENGTH`); compile-asserted against
 /// `size_of::<InstrAccountHeader>()` in decode/instr.rs.
 pub const INSTR_HEADER_LEN: usize = 1064;
-/// Header + 4 ladders × 20 × 16 B — the decoded region; the rest of the
-/// ~766–792 KB account (RB-tree book internals) is not decoded.
+/// Header + 4 ladders × 20 × 16 B: the whole instrument account (its
+/// `space` on mainnet, read 2026-11-30).
 pub const INSTR_SNAPSHOT_LEN: usize = 2344;
 
 /// Seed for the program's `drvsAuthority` PDA (kit `engine/index.ts:521`).

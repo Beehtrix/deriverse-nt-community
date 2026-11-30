@@ -278,8 +278,9 @@ async fn run_session(
                 }
             }
             _ = staleness.tick() => {
-                // slotSubscribe ticks ~2.5/s; >30s of silence on a
-                // socket carrying any subscription = dead feed.
+                // slotSubscribe ticks once a slot (about 4.7 a second at
+                // a 214 ms slot); >30s of silence on a socket carrying any
+                // subscription = dead feed.
                 let has_subs = !registry.lock().expect("ws registry lock").specs.is_empty();
                 if has_subs && last_text_at.elapsed() > Duration::from_secs(30) {
                     log::error!("deriverse ws stale (>30s no frames) — reconnecting");
