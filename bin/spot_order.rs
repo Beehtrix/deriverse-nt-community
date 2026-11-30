@@ -13,6 +13,9 @@
 //!          [--marketable --ioc] crossing IOC (acceptance 6)
 //!   cancel --keypair <path> --instr 0 --side bid|ask --order-id <i64>
 //!
+//! Endpoint flags (every subcommand): `--rpc-url <url>`, `--ws-url <url>`,
+//! `--api-key-file <path>` (the key travels as a header, never in a URL).
+//!
 //! Close/flatten flows QUANTITY-TARGET the venue's own state (client
 //! primary account balance, decode/client.rs): the venue oversell-rejects
 //! (InsufficientFunds 132) and never clamps, so recomputing a close qty
@@ -29,13 +32,13 @@ use std::sync::Arc;
 use solana_pubkey::Pubkey;
 
 use nautilus_deriverse::common::consts::{DF, USDC_MINT};
-use nautilus_deriverse::config::DeriverseExecClientConfig;
+use nautilus_deriverse::config::{DeriverseExecClientConfig, EndpointArgs};
 use nautilus_deriverse::decode::client::{
     client_spot_token_balance, decode_client_primary, qty_target_from_balance,
 };
 use nautilus_deriverse::decode::instr::decode_instr_account;
 use nautilus_deriverse::decode::logs::{decode_program_data_line, DeriverseLogEvent};
-use nautilus_deriverse::rpc::{DeriverseRpcClient, SolanaRpc};
+use nautilus_deriverse::rpc::SolanaRpc;
 use nautilus_deriverse::tx::accounts::{resolve_directory, resolve_instrument_lut, VenueContext};
 use nautilus_deriverse::tx::build::{
     snap_qty_to_step_raw, NewSpotOrderArgs, SpotOrderCancelArgs, TxBuilder,
@@ -104,18 +107,15 @@ async fn main() -> anyhow::Result<()> {
         "ask" => 1,
         other => anyhow::bail!("--side must be bid|ask, got {other}"),
     };
+    let endpoint = EndpointArgs::parse(&std::env::args().collect::<Vec<_>>())?;
     let cfg = DeriverseExecClientConfig {
         keypair_path: Some(keypair_path.clone().into()),
         ..Default::default()
-    };
+    }
+    .with_endpoint(&endpoint);
     let key = load_signing_key(Path::new(&keypair_path))?;
     let signer = signer_pubkey(&key);
-    let rpc = Arc::new(DeriverseRpcClient::new(
-        cfg.effective_rpc_url(),
-        cfg.effective_program_id(),
-        cfg.commitment,
-        cfg.http_timeout_secs,
-    )?);
+    let rpc = Arc::new(cfg.rpc_client()?);
     let program_id = Pubkey::from_str(&cfg.effective_program_id())?;
     let dir = resolve_directory(rpc.as_ref(), &program_id, cfg.effective_program_version()).await?;
     let ctx = VenueContext::new(dir, signer);

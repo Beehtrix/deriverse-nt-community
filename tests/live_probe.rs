@@ -24,6 +24,7 @@ async fn http_get_version_and_slot_on_both_endpoints() {
             PROGRAM_ID.to_string(),
             Commitment::Confirmed,
             15,
+            None,
         )
         .expect("client");
         let slot = rpc.get_slot().await.expect("getSlot");

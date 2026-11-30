@@ -8,6 +8,9 @@
 //!   check   --keypair <path>              — SOL + USDC ATA + client account status
 //!   init-deposit --keypair <path> --usdc <amount> — build/sign/send/confirm
 //!
+//! Endpoint flags (every subcommand): `--rpc-url <url>`, `--ws-url <url>`,
+//! `--api-key-file <path>` (the key travels as a header, never in a URL).
+//!
 //! SECRETS: key bytes never leave process memory; only the pubkey and the
 //! keypair PATH are ever printed (Invariant 10).
 
@@ -20,7 +23,7 @@ use ed25519_dalek::SigningKey;
 use solana_pubkey::Pubkey;
 
 use nautilus_deriverse::common::consts::{TOKEN_PROGRAM, USDC_MINT};
-use nautilus_deriverse::config::DeriverseExecClientConfig;
+use nautilus_deriverse::config::{DeriverseExecClientConfig, EndpointArgs};
 use nautilus_deriverse::rpc::{DeriverseRpcClient, SolanaRpc};
 use nautilus_deriverse::tx::accounts::{associated_token_address, resolve_directory, VenueContext};
 use nautilus_deriverse::tx::build::{DepositArgs, TxBuilder};
@@ -68,10 +71,12 @@ async fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let cmd = std::env::args().nth(1).unwrap_or_default();
     let keypair_path = required("--keypair")?;
+    let endpoint = EndpointArgs::parse(&std::env::args().collect::<Vec<_>>())?;
     let cfg = DeriverseExecClientConfig {
         keypair_path: Some(keypair_path.clone().into()),
         ..Default::default()
-    };
+    }
+    .with_endpoint(&endpoint);
     match cmd.as_str() {
         "keygen" => {
             anyhow::ensure!(
@@ -99,12 +104,7 @@ async fn main() -> anyhow::Result<()> {
         "check" => {
             let key = load_signing_key(Path::new(&keypair_path))?;
             let signer = signer_pubkey(&key);
-            let rpc = DeriverseRpcClient::new(
-                cfg.effective_rpc_url(),
-                cfg.effective_program_id(),
-                cfg.commitment,
-                cfg.http_timeout_secs,
-            )?;
+            let rpc = cfg.rpc_client()?;
             let ctx = context(&cfg, &rpc, signer).await?;
             let sol = rpc.get_balance(&signer.to_string()).await? as f64 / 1e9;
             let usdc_mint = Pubkey::from_str(USDC_MINT)?;
@@ -138,12 +138,7 @@ async fn main() -> anyhow::Result<()> {
             );
             let key = load_signing_key(Path::new(&keypair_path))?;
             let signer = signer_pubkey(&key);
-            let rpc = Arc::new(DeriverseRpcClient::new(
-                cfg.effective_rpc_url(),
-                cfg.effective_program_id(),
-                cfg.commitment,
-                cfg.http_timeout_secs,
-            )?);
+            let rpc = Arc::new(cfg.rpc_client()?);
             let ctx = context(&cfg, rpc.as_ref(), signer).await?;
             // USDC token id = instr 0's crncy token (no hardcoded registry ids).
             let instr0 = ctx

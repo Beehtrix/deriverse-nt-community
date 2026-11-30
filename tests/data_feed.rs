@@ -7,6 +7,7 @@
 
 mod common;
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,6 +17,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::Message;
 
 use nautilus_common::clients::DataClient;
@@ -48,6 +50,8 @@ struct ServerState {
     open: AtomicUsize,
     /// The newest socket, while it is open.
     newest: Mutex<Option<Peer>>,
+    /// The `x-api-key` header of each handshake, in order.
+    api_keys: Mutex<Vec<Option<String>>>,
 }
 
 struct PubsubServer {
@@ -77,7 +81,18 @@ impl PubsubServer {
                 let Ok((tcp, _)) = listener.accept().await else {
                     break;
                 };
-                let Ok(socket) = tokio_tungstenite::accept_async(tcp).await else {
+                let seen = Arc::clone(&shared);
+                // The error type is the handshake callback's, not this test's.
+                #[allow(clippy::result_large_err)]
+                let capture = move |request: &Request, response: Response| {
+                    let key = request
+                        .headers()
+                        .get("x-api-key")
+                        .map(|v| v.to_str().expect("ascii header").to_string());
+                    seen.api_keys.lock().expect("server lock").push(key);
+                    Ok(response)
+                };
+                let Ok(socket) = tokio_tungstenite::accept_hdr_async(tcp, capture).await else {
                     continue;
                 };
                 shared.accepted.fetch_add(1, Ordering::SeqCst);
@@ -145,6 +160,10 @@ impl PubsubServer {
         self.state.open.load(Ordering::SeqCst)
     }
 
+    fn api_keys(&self) -> Vec<Option<String>> {
+        self.state.api_keys.lock().expect("server lock").clone()
+    }
+
     /// `accountSubscribe` requests acknowledged on the newest open socket.
     fn account_subscriptions(&self) -> usize {
         self.state
@@ -205,10 +224,18 @@ fn subscribe(client: &mut DeriverseDataClient) {
 /// A connected data client over the scripted venue and `server`, and the
 /// receiver of the events it emits.
 async fn connected(server: &PubsubServer) -> (DeriverseDataClient, UnboundedReceiver<DataEvent>) {
+    connected_with(server, None).await
+}
+
+async fn connected_with(
+    server: &PubsubServer,
+    api_key_path: Option<PathBuf>,
+) -> (DeriverseDataClient, UnboundedReceiver<DataEvent>) {
     let (tx, rx) = mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
     let config = DeriverseDataClientConfig {
         ws_url: Some(server.url.clone()),
+        api_key_path,
         ..DeriverseDataClientConfig::default()
     };
     let mut client = DeriverseDataClient::new(ClientId::from("DERIVERSE"), config)
@@ -298,7 +325,7 @@ async fn reset_closes_the_socket_and_a_new_subscription_delivers() {
 #[tokio::test]
 async fn a_socket_closed_after_the_handshake_is_retried_with_a_growing_delay() {
     let server = PubsubServer::closing_after_handshake().await;
-    let ws = DeriverseRpcSubscriptionClient::new(server.url.clone(), Commitment::Confirmed);
+    let ws = DeriverseRpcSubscriptionClient::new(server.url.clone(), Commitment::Confirmed, None);
     let _slots = ws.slot_subscribe();
     ws.connect();
     tokio::time::sleep(Duration::from_millis(600)).await;
@@ -309,4 +336,25 @@ async fn a_socket_closed_after_the_handshake_is_retried_with_a_growing_delay() {
         (2..=3).contains(&sockets),
         "expected 2 sockets in 600 ms (3 at most), got {sockets}"
     );
+}
+
+/// The data client's sockets authenticate by header, on the first session
+/// and on the one after a reconnect; a client without a key sends none.
+#[tokio::test]
+async fn every_websocket_handshake_carries_the_api_key() {
+    let key_path = std::env::temp_dir().join(format!("{}-apikey-feed", std::process::id()));
+    std::fs::write(&key_path, "k-5e2b-secret\n").expect("write key file");
+    let server = PubsubServer::serving().await;
+    let (mut client, _rx) = connected_with(&server, Some(key_path)).await;
+    eventually(|| server.accepted() == 1).await;
+    client.disconnect().await.expect("disconnect");
+    client.connect().await.expect("connect again");
+    eventually(|| server.accepted() == 2).await;
+    let key = Some("k-5e2b-secret".to_string());
+    assert_eq!(server.api_keys(), [key.clone(), key]);
+
+    let keyless = PubsubServer::serving().await;
+    let (_client, _rx) = connected(&keyless).await;
+    eventually(|| keyless.accepted() == 1).await;
+    assert_eq!(keyless.api_keys(), [None]);
 }

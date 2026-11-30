@@ -140,7 +140,7 @@ use crate::decode::client::{
 use crate::decode::instr::decode_instr_account;
 use crate::decode::logs::{decode_program_data_line, logs_truncated, DeriverseLogEvent};
 use crate::decode::spot::{order_count, spot_client_info, spot_client_info_end};
-use crate::rpc::{DeriverseRpcClient, SolanaRpc};
+use crate::rpc::SolanaRpc;
 use crate::tx::accounts::{
     resolve_directory, resolve_instrument_lut, spot_client_infos_address, InstrMeta, VenueContext,
     VenueDirectory,
@@ -1054,12 +1054,7 @@ impl DeriverseExecutionClient {
         let (rpc, key): (Arc<dyn SolanaRpc>, Arc<SigningKey>) = match &self.seam {
             Some((rpc, key)) => (Arc::clone(rpc), Arc::clone(key)),
             None => {
-                let rpc = DeriverseRpcClient::new(
-                    cfg.effective_rpc_url(),
-                    cfg.effective_program_id(),
-                    cfg.commitment,
-                    cfg.http_timeout_secs,
-                )?;
+                let rpc = cfg.rpc_client()?;
                 let path = cfg
                     .keypair_path
                     .as_deref()

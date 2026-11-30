@@ -6,6 +6,8 @@
 //!       from the NT data-event channel for N minutes, then verify:
 //!       quotes > 0, zero monotonicity violations (drops are counted, never
 //!       emitted), ≥1 REST reconcile agreement. Exits non-zero on failure.
+//! Endpoint flags (every subcommand): `--rpc-url <url>`, `--ws-url <url>`,
+//! `--api-key-file <path>` (the key travels as a header, never in a URL).
 
 use std::str::FromStr;
 
@@ -19,11 +21,10 @@ use nautilus_model::data::Data;
 use nautilus_model::identifiers::ClientId;
 
 use nautilus_deriverse::common::consts::{PROGRAM_ID, PROGRAM_VERSION};
-use nautilus_deriverse::common::enums::Commitment;
-use nautilus_deriverse::config::DeriverseDataClientConfig;
+use nautilus_deriverse::config::{DeriverseDataClientConfig, EndpointArgs};
 use nautilus_deriverse::data::{DeriverseDataClient, FeedFreshness};
 use nautilus_deriverse::decode::instr::decode_instr_account;
-use nautilus_deriverse::rpc::{DeriverseRpcClient, SolanaRpc};
+use nautilus_deriverse::rpc::SolanaRpc;
 use nautilus_deriverse::tx::accounts::resolve_directory;
 
 fn arg(name: &str, default: &str) -> String {
@@ -33,15 +34,6 @@ fn arg(name: &str, default: &str) -> String {
         .and_then(|i| args.get(i + 1))
         .cloned()
         .unwrap_or_else(|| default.to_string())
-}
-
-fn rpc_client(cfg: &DeriverseDataClientConfig) -> anyhow::Result<DeriverseRpcClient> {
-    DeriverseRpcClient::new(
-        cfg.effective_rpc_url(),
-        cfg.effective_program_id(),
-        Commitment::Confirmed,
-        cfg.http_timeout_secs,
-    )
 }
 
 // current_thread flavor is LOAD-BEARING: the NT data-event sender is a
@@ -56,17 +48,18 @@ async fn main() -> anyhow::Result<()> {
     let cmd = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "version".to_string());
-    let cfg = DeriverseDataClientConfig::default();
+    let endpoint = EndpointArgs::parse(&std::env::args().collect::<Vec<_>>())?;
+    let cfg = DeriverseDataClientConfig::default().with_endpoint(&endpoint);
     match cmd.as_str() {
         "version" => {
-            let rpc = rpc_client(&cfg)?;
+            let rpc = cfg.rpc_client()?;
             println!("rpc: {}", cfg.effective_rpc_url());
             println!("slot: {}", rpc.get_slot().await?);
             println!("block height: {}", rpc.get_block_height().await?);
         }
         "account" => {
             let instr_id: u32 = arg("--instr", "0").parse()?;
-            let rpc = rpc_client(&cfg)?;
+            let rpc = cfg.rpc_client()?;
             let program_id = Pubkey::from_str(PROGRAM_ID)?;
             let dir = resolve_directory(&rpc, &program_id, PROGRAM_VERSION).await?;
             let meta = dir

@@ -15,11 +15,14 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
 use crate::common::enums::Commitment;
 use crate::rpc::http::decode_account_data;
+use crate::rpc::{ApiKey, API_KEY_HEADER};
 
 /// One `accountNotification` (full current-state snapshot — no delta
 /// variant exists on this API).
@@ -99,6 +102,8 @@ impl Registry {
 pub struct DeriverseRpcSubscriptionClient {
     ws_url: String,
     commitment: Commitment,
+    /// Sent as a header of every websocket handshake.
+    api_key: Option<ApiKey>,
     registry: Arc<Mutex<Registry>>,
     /// Wakes the actor to (re)send subscribe frames for new specs.
     resubscribe: Arc<tokio::sync::Notify>,
@@ -108,10 +113,11 @@ pub struct DeriverseRpcSubscriptionClient {
 
 impl DeriverseRpcSubscriptionClient {
     #[must_use]
-    pub fn new(ws_url: String, commitment: Commitment) -> Self {
+    pub fn new(ws_url: String, commitment: Commitment, api_key: Option<ApiKey>) -> Self {
         Self {
             ws_url,
             commitment,
+            api_key,
             registry: Arc::new(Mutex::new(Registry::default())),
             resubscribe: Arc::new(tokio::sync::Notify::new()),
             cancel: CancellationToken::new(),
@@ -160,6 +166,7 @@ impl DeriverseRpcSubscriptionClient {
             return;
         }
         let ws_url = self.ws_url.clone();
+        let api_key = self.api_key.clone();
         let commitment = self.commitment;
         let registry = Arc::clone(&self.registry);
         let resubscribe = Arc::clone(&self.resubscribe);
@@ -168,7 +175,15 @@ impl DeriverseRpcSubscriptionClient {
             let mut delay = RECONNECT_DELAY_MIN;
             loop {
                 let began = tokio::time::Instant::now();
-                let end = run_session(&ws_url, commitment, &registry, &resubscribe, &cancel).await;
+                let end = run_session(
+                    &ws_url,
+                    api_key.as_ref(),
+                    commitment,
+                    &registry,
+                    &resubscribe,
+                    &cancel,
+                )
+                .await;
                 if end == SessionEnd::Cancelled {
                     break;
                 }
@@ -211,12 +226,25 @@ enum SessionEnd {
 /// then route frames until the socket ends or `cancel` fires.
 async fn run_session(
     ws_url: &str,
+    api_key: Option<&ApiKey>,
     commitment: Commitment,
     registry: &Arc<Mutex<Registry>>,
     resubscribe: &tokio::sync::Notify,
     cancel: &CancellationToken,
 ) -> SessionEnd {
-    let mut socket = match tokio_tungstenite::connect_async(ws_url).await {
+    let mut request = match ws_url.into_client_request() {
+        Ok(request) => request,
+        Err(e) => {
+            log::error!("deriverse ws url: {e}");
+            return SessionEnd::Dropped;
+        }
+    };
+    if let Some(key) = api_key {
+        let mut value = HeaderValue::from_str(key.expose()).expect("an ApiKey is visible ASCII");
+        value.set_sensitive(true);
+        request.headers_mut().insert(API_KEY_HEADER, value);
+    }
+    let mut socket = match tokio_tungstenite::connect_async(request).await {
         Ok((socket, _resp)) => socket,
         Err(e) => {
             log::error!("deriverse ws connect failed: {e}");
@@ -429,6 +457,7 @@ mod tests {
         let client = DeriverseRpcSubscriptionClient::new(
             "wss://unused.invalid".to_string(),
             Commitment::Confirmed,
+            None,
         );
         let rx = client.account_subscribe("SomePubkey".to_string());
         (client, rx)
@@ -511,6 +540,7 @@ mod tests {
         let client = DeriverseRpcSubscriptionClient::new(
             "wss://unused.invalid".to_string(),
             Commitment::Confirmed,
+            None,
         );
         let mut rx = client.slot_subscribe();
         client.registry.lock().unwrap().pending.insert(1, 0);

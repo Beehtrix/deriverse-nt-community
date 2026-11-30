@@ -5,6 +5,9 @@
 //! - `--account spot-client-infos` (M1c, spec §1.8): instr `i`'s whole
 //!   `SpotClientInfos` account → `spot_client_infos_instr{i}.{bin,json}`.
 //!
+//! Endpoint flags (every subcommand): `--rpc-url <url>`, `--ws-url <url>`,
+//! `--api-key-file <path>` (the key travels as a header, never in a URL).
+//!
 //! Usage: drv-capture [--account instr|spot-client-infos] [--instr 0]
 //!                    [--out-dir crates/adapters/deriverse/tests/fixtures]
 
@@ -13,11 +16,10 @@ use std::str::FromStr;
 use solana_pubkey::Pubkey;
 
 use nautilus_deriverse::common::consts::{INSTR_SNAPSHOT_LEN, PROGRAM_ID, PROGRAM_VERSION};
-use nautilus_deriverse::common::enums::Commitment;
-use nautilus_deriverse::config::DeriverseDataClientConfig;
+use nautilus_deriverse::config::{DeriverseDataClientConfig, EndpointArgs};
 use nautilus_deriverse::decode::instr::decode_instr_account;
 use nautilus_deriverse::decode::spot::spot_client_info;
-use nautilus_deriverse::rpc::{DeriverseRpcClient, SolanaRpc};
+use nautilus_deriverse::rpc::SolanaRpc;
 use nautilus_deriverse::tx::accounts::{resolve_directory, spot_client_infos_address};
 
 fn arg(name: &str, default: &str) -> String {
@@ -39,13 +41,9 @@ async fn main() -> anyhow::Result<()> {
         account == "instr" || account == "spot-client-infos",
         "--account must be instr or spot-client-infos, got {account}"
     );
-    let cfg = DeriverseDataClientConfig::default();
-    let rpc = DeriverseRpcClient::new(
-        cfg.effective_rpc_url(),
-        cfg.effective_program_id(),
-        Commitment::Confirmed,
-        cfg.http_timeout_secs,
-    )?;
+    let endpoint = EndpointArgs::parse(&std::env::args().collect::<Vec<_>>())?;
+    let cfg = DeriverseDataClientConfig::default().with_endpoint(&endpoint);
+    let rpc = cfg.rpc_client()?;
     let program_id = Pubkey::from_str(PROGRAM_ID)?;
     let dir = resolve_directory(&rpc, &program_id, PROGRAM_VERSION).await?;
     let meta = dir

@@ -46,7 +46,7 @@ use crate::common::symbol::{spot_symbol, token_currency};
 use crate::config::DeriverseDataClientConfig;
 use crate::decode::instr::{decode_instr_account, InstrSnapshot};
 use crate::rpc::ws::DeriverseRpcSubscriptionClient;
-use crate::rpc::{DeriverseRpcClient, SolanaRpc};
+use crate::rpc::SolanaRpc;
 use crate::tx::accounts::{resolve_directory, InstrMeta, VenueDirectory};
 
 // ── FeedFreshness ──────────────────────────────────────────────────────────
@@ -302,16 +302,8 @@ impl std::fmt::Debug for DeriverseDataClient {
 
 impl DeriverseDataClient {
     pub fn new(client_id: ClientId, config: DeriverseDataClientConfig) -> anyhow::Result<Self> {
-        let rpc: Arc<dyn SolanaRpc> = Arc::new(DeriverseRpcClient::new(
-            config.effective_rpc_url(),
-            config.effective_program_id(),
-            config.commitment,
-            config.http_timeout_secs,
-        )?);
-        let ws = Arc::new(DeriverseRpcSubscriptionClient::new(
-            config.effective_ws_url(),
-            config.commitment,
-        ));
+        let rpc: Arc<dyn SolanaRpc> = Arc::new(config.rpc_client()?);
+        let ws = Arc::new(config.subscription_client()?);
         let freshness = FeedFreshness::new(config.staleness_threshold_slots);
         Ok(Self {
             client_id,
@@ -604,10 +596,7 @@ impl DataClient for DeriverseDataClient {
         *self.directory.write().expect("directory lock") = Some(dir);
         // One subscription client per session: the one `end_session` stopped
         // does not start again.
-        self.ws = Arc::new(DeriverseRpcSubscriptionClient::new(
-            self.config.effective_ws_url(),
-            self.config.commitment,
-        ));
+        self.ws = Arc::new(self.config.subscription_client()?);
         self.ws.connect();
         self.spawn_heartbeat_and_watchdog();
         self.spawn_reconcile();

@@ -4,9 +4,11 @@
 //! tests (`tests/exec_client.rs`) against `tests/common/mod.rs`'s
 //! `ScriptedRpc`.
 
+pub mod auth;
 pub mod http;
 pub mod ws;
 
+pub use auth::{ApiKey, API_KEY_HEADER};
 pub use http::{decode_account_data, DeriverseRpcClient};
 
 /// One entry of `getSignatureStatuses`.

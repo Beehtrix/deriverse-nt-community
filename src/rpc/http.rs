@@ -14,7 +14,7 @@ use nautilus_network::http::{HttpClient, Method};
 use serde_json::{json, Value};
 
 use crate::common::enums::Commitment;
-use crate::rpc::{SendError, SignatureStatus, SolanaRpc};
+use crate::rpc::{ApiKey, SendError, SignatureStatus, SolanaRpc, API_KEY_HEADER};
 
 /// Decode an RPC account `data` field: `["<b64>", "base64"]` or
 /// `["<b64>", "base64+zstd"]`.
@@ -44,15 +44,21 @@ pub struct DeriverseRpcClient {
     program_id: String,
     commitment: Commitment,
     client: HttpClient,
+    /// Sent with each request, never held by `client`: its `Debug` prints
+    /// the headers it holds.
+    api_key: Option<ApiKey>,
     next_id: AtomicU64,
 }
 
 impl DeriverseRpcClient {
+    /// `api_key`, when given, authenticates every request by header; the
+    /// URL is sent as given.
     pub fn new(
         rpc_url: String,
         program_id: String,
         commitment: Commitment,
         timeout_secs: u64,
+        api_key: Option<ApiKey>,
     ) -> anyhow::Result<Self> {
         let mut headers = HashMap::new();
         headers.insert("Content-Type".to_string(), "application/json".to_string());
@@ -63,8 +69,16 @@ impl DeriverseRpcClient {
             program_id,
             commitment,
             client,
+            api_key,
             next_id: AtomicU64::new(1),
         })
+    }
+
+    /// The headers of one request: the API key, when there is one.
+    fn auth_headers(&self) -> Option<HashMap<String, String>> {
+        self.api_key
+            .as_ref()
+            .map(|key| HashMap::from([(API_KEY_HEADER.to_string(), key.expose().to_string())]))
     }
 
     /// POST one JSON-RPC call; returns the `result` member. A JSON-RPC
@@ -78,7 +92,7 @@ impl DeriverseRpcClient {
                 Method::POST,
                 self.rpc_url.clone(),
                 None,
-                None,
+                self.auth_headers(),
                 Some(serde_json::to_vec(&body)?),
                 None,
                 None,
@@ -320,7 +334,7 @@ impl SolanaRpc for DeriverseRpcClient {
                 Method::POST,
                 self.rpc_url.clone(),
                 None,
-                None,
+                self.auth_headers(),
                 Some(serde_json::to_vec(&body).map_err(|e| SendError::Transport(e.to_string()))?),
                 None,
                 None,
@@ -462,15 +476,21 @@ mod tests {
 
     /// Minimal loopback HTTP/1.1 responder (hermetic — no external hosts):
     /// serves one canned JSON-RPC body per connection, capturing each
-    /// request body for wire assertions.
+    /// request's body and its head (lower-cased) for wire assertions.
     async fn spawn_capture_server(
         responses: Vec<String>,
-    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let captured = std::sync::Arc::clone(&bodies);
+        let heads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_heads = std::sync::Arc::clone(&heads);
         tokio::spawn(async move {
             for resp_body in responses {
                 let Ok((mut sock, _)) = listener.accept().await else {
@@ -488,6 +508,7 @@ mod tests {
                     buf.extend_from_slice(&tmp[..n]);
                     if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                         let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                        captured_heads.lock().unwrap().push(head.clone());
                         let content_length: usize = head
                             .lines()
                             .find_map(|l| l.strip_prefix("content-length:"))
@@ -516,7 +537,99 @@ mod tests {
                 let _ = sock.shutdown().await;
             }
         });
-        (format!("http://{addr}"), bodies)
+        (format!("http://{addr}"), bodies, heads)
+    }
+
+    const SLOT_REPLY: &str = r#"{"jsonrpc":"2.0","id":1,"result":361000500}"#;
+
+    /// The lines of a captured request head (lower-cased by the server).
+    fn has_line(head: &str, line: &str) -> bool {
+        head.lines().any(|l| l.trim() == line)
+    }
+
+    #[tokio::test]
+    async fn the_api_key_is_sent_as_a_header_and_the_url_is_untouched() {
+        let (url, _bodies, heads) = spawn_capture_server(vec![SLOT_REPLY.to_string()]).await;
+        let client = DeriverseRpcClient::new(
+            url,
+            crate::common::consts::PROGRAM_ID.to_string(),
+            Commitment::Confirmed,
+            5,
+            ApiKey::from_content("k-3f9a-secret"),
+        )
+        .unwrap();
+        assert_eq!(client.get_slot().await.unwrap(), 361_000_500);
+        let heads = heads.lock().unwrap();
+        assert!(has_line(&heads[0], "post / http/1.1"), "{}", heads[0]);
+        assert!(
+            has_line(&heads[0], "x-api-key: k-3f9a-secret"),
+            "{}",
+            heads[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn without_an_api_key_no_such_header_is_sent() {
+        let (url, _bodies, heads) = spawn_capture_server(vec![SLOT_REPLY.to_string()]).await;
+        let client = DeriverseRpcClient::new(
+            url,
+            crate::common::consts::PROGRAM_ID.to_string(),
+            Commitment::Confirmed,
+            5,
+            None,
+        )
+        .unwrap();
+        assert_eq!(client.get_slot().await.unwrap(), 361_000_500);
+        let heads = heads.lock().unwrap();
+        assert!(!heads[0].contains("x-api-key"), "{}", heads[0]);
+    }
+
+    #[test]
+    fn rpc_client_debug_never_shows_the_api_key() {
+        let client = DeriverseRpcClient::new(
+            "http://127.0.0.1:9".to_string(),
+            crate::common::consts::PROGRAM_ID.to_string(),
+            Commitment::Confirmed,
+            5,
+            ApiKey::from_content("k-3f9a-secret"),
+        )
+        .unwrap();
+        let shown = format!("{client:?}");
+        assert!(!shown.contains("3f9a"), "{shown}");
+    }
+
+    /// Both configs build their client through `rpc_client()`: a config
+    /// with `api_key_path` set yields a client that sends that file's key.
+    #[tokio::test]
+    async fn a_config_with_an_api_key_path_builds_a_client_that_sends_the_key() {
+        use crate::config::{DeriverseDataClientConfig, DeriverseExecClientConfig};
+        let key_path = std::env::temp_dir().join(format!("{}-apikey-config", std::process::id()));
+        std::fs::write(&key_path, "k-7c1d-secret\n").unwrap();
+        let (url, _bodies, heads) =
+            spawn_capture_server(vec![SLOT_REPLY.to_string(), SLOT_REPLY.to_string()]).await;
+        let data = DeriverseDataClientConfig {
+            rpc_url: Some(url.clone()),
+            api_key_path: Some(key_path.clone()),
+            ..Default::default()
+        };
+        let exec = DeriverseExecClientConfig {
+            rpc_url: Some(url),
+            api_key_path: Some(key_path),
+            ..Default::default()
+        };
+        assert_eq!(
+            data.rpc_client().unwrap().get_slot().await.unwrap(),
+            361_000_500
+        );
+        assert_eq!(
+            exec.rpc_client().unwrap().get_slot().await.unwrap(),
+            361_000_500
+        );
+        let heads = heads.lock().unwrap();
+        assert_eq!(heads.len(), 2);
+        for head in heads.iter() {
+            assert!(has_line(head, "x-api-key: k-7c1d-secret"), "{head}");
+        }
     }
 
     /// M1b review round 2 (nit): pin the WIRING, not just the params
@@ -527,12 +640,14 @@ mod tests {
     async fn trait_methods_send_search_transaction_history_per_contract() {
         let resp =
             r#"{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":361000500},"value":[null]}}"#;
-        let (url, bodies) = spawn_capture_server(vec![resp.to_string(), resp.to_string()]).await;
+        let (url, bodies, _heads) =
+            spawn_capture_server(vec![resp.to_string(), resp.to_string()]).await;
         let client = DeriverseRpcClient::new(
             url,
             crate::common::consts::PROGRAM_ID.to_string(),
             Commitment::Confirmed,
             5,
+            None,
         )
         .unwrap();
         assert!(client.get_signature_status("sigW").await.unwrap().is_none());
@@ -559,12 +674,13 @@ mod tests {
     #[tokio::test]
     async fn get_epoch_info_tuple_order_is_slot_then_height() {
         let resp = r#"{"jsonrpc":"2.0","id":1,"result":{"absoluteSlot":360000123,"blockHeight":340000456,"epoch":812,"slotIndex":5,"slotsInEpoch":432000,"transactionCount":0}}"#;
-        let (url, bodies) = spawn_capture_server(vec![resp.to_string()]).await;
+        let (url, bodies, _heads) = spawn_capture_server(vec![resp.to_string()]).await;
         let client = DeriverseRpcClient::new(
             url,
             crate::common::consts::PROGRAM_ID.to_string(),
             Commitment::Confirmed,
             5,
+            None,
         )
         .unwrap();
         let (absolute_slot, block_height) = client.get_epoch_info().await.unwrap();

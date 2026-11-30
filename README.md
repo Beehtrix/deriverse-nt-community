@@ -207,6 +207,7 @@ Every field is optional and defaults to Deriverse mainnet:
 |---|---|---|
 | `rpc_url` | `https://rpc-mainnet.deriverse.io` | Solana RPC, HTTP — snapshots and reconciliation |
 | `ws_url` | `wss://rpc-mainnet.deriverse.io` | Solana RPC, WebSocket — the `accountSubscribe` live feed |
+| `api_key_path` | none | A file holding your RPC provider's API key, for a keyed endpoint |
 | `program_id` | mainnet program | The Deriverse on-chain program |
 | `program_version` | mainnet version | Override **together with** `program_id` to target devnet |
 | `commitment` | `Confirmed` | Solana commitment level |
@@ -214,9 +215,12 @@ Every field is optional and defaults to Deriverse mainnet:
 | `reconcile_interval_secs` | — | How often to re-fetch a snapshot and check it against the live feed |
 | `staleness_threshold_slots` | — | How many slots without an update before the feed is flagged stale |
 
-`rpc_url`, here and in the exec config, carries no credential: no key in its
-path or query. A keyed provider, if one is ever supported, authenticates by
-header, in a later milestone.
+`rpc_url` and `ws_url`, here and in the exec config, carry no credential: no
+key in the path or query. A keyed provider is authenticated by header: put the
+key in a file (one line) and set `api_key_path`, in both configs. The adapter
+sends it as `x-api-key` on every HTTP request and websocket handshake. Like the
+wallet key, its value never appears in a log, an error or `Debug` output; only
+the path does.
 
 An endpoint works when it takes no credential in its URL and serves
 `accountSubscribe`, `getProgramAccounts` with `memcmp` and `dataSlice` (the
@@ -231,9 +235,14 @@ own, and it serves all four.
 let data_config = DeriverseDataClientConfig {
     rpc_url: Some("https://my-private-rpc.example.com".into()),
     ws_url:  Some("wss://my-private-rpc.example.com".into()),
+    api_key_path: Some("/path/to/secrets/rpc-api-key".into()), // omit for a keyless endpoint
     ..Default::default()
 };
 ```
+
+The bundled tools (`drv-probe`, `drv-capture`, `drv-setup`, `drv-spot-order`,
+`drv-exec-live`) take the same three settings as flags: `--rpc-url <url>`,
+`--ws-url <url>` and `--api-key-file <path>`.
 
 ### Execution
 

@@ -3,6 +3,7 @@
 //!
 //!   drv-exec-live <gate0|ioc-nomatch|ioc-fill|sell-back> --keypair <path>
 //!                 --out <file.jsonl> [--qty <q>]
+//!                 [--rpc-url <url>] [--ws-url <url>] [--api-key-file <path>]
 //!
 //! | Command | Order |
 //! |---|---|
@@ -61,7 +62,7 @@ use nautilus_model::instruments::{Instrument, InstrumentAny};
 use nautilus_model::orders::{Order, OrderAny};
 
 use nautilus_deriverse::common::consts::{DF, INSTR_SNAPSHOT_LEN, PRICE_PRECISION};
-use nautilus_deriverse::config::DeriverseExecClientConfig;
+use nautilus_deriverse::config::{DeriverseExecClientConfig, EndpointArgs};
 use nautilus_deriverse::data::instrument_from_meta;
 use nautilus_deriverse::decode::client::client_spot_token_balance;
 use nautilus_deriverse::decode::instr::decode_instr_account;
@@ -747,12 +748,7 @@ struct Venue {
 
 impl Venue {
     async fn open(cfg: &DeriverseExecClientConfig) -> anyhow::Result<Self> {
-        let rpc = DeriverseRpcClient::new(
-            cfg.effective_rpc_url(),
-            cfg.effective_program_id(),
-            cfg.commitment,
-            cfg.http_timeout_secs,
-        )?;
+        let rpc = cfg.rpc_client()?;
         let path = cfg.keypair_path.as_deref().context("--keypair")?;
         let signer = signer_pubkey(&load_signing_key(path)?);
         let program_id = Pubkey::from_str(&cfg.effective_program_id())?;
@@ -1119,11 +1115,13 @@ fn parse_args(argv: &[String]) -> anyhow::Result<Args> {
 }
 
 async fn run() -> anyhow::Result<bool> {
-    let args = parse_args(&std::env::args().collect::<Vec<_>>())?;
+    let argv = std::env::args().collect::<Vec<_>>();
+    let args = parse_args(&argv)?;
     let cfg = DeriverseExecClientConfig {
         keypair_path: Some(args.keypair.clone()),
         ..Default::default()
-    };
+    }
+    .with_endpoint(&EndpointArgs::parse(&argv)?);
     let venue = Venue::open(&cfg).await?;
     let pair = venue.pair();
     let mut out = Out::open(&args.out)?;
