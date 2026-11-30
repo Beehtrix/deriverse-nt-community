@@ -41,7 +41,7 @@ use nautilus_deriverse::tx::build::{
     snap_qty_to_step_raw, NewSpotOrderArgs, SpotOrderCancelArgs, TxBuilder,
 };
 use nautilus_deriverse::tx::keys::{load_signing_key, signer_pubkey};
-use nautilus_deriverse::tx::send::{BlockhashCache, SubmitOutcome, TxLedger, TxRecord, TxSender};
+use nautilus_deriverse::tx::send::{SubmitOutcome, TxLedger, TxRecord, TxSender};
 
 fn arg(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
@@ -144,7 +144,6 @@ async fn main() -> anyhow::Result<()> {
     let luts = vec![resolve_instrument_lut(rpc.as_ref(), &meta).await?];
 
     let ledger: TxLedger<String> = TxLedger::new();
-    let blockhash_cache = BlockhashCache::new(Arc::clone(&rpc), cfg.blockhash_refresh_secs);
     let sender = TxSender {
         rpc: Arc::clone(&rpc),
         poll_interval_ms: cfg.signature_poll_interval_ms,
@@ -273,7 +272,7 @@ async fn main() -> anyhow::Result<()> {
                 Some(raw) => builder.new_spot_order_ix_raw(&order_args, raw)?,
                 None => builder.new_spot_order_ix(&order_args)?,
             };
-            let (blockhash, lvbh) = blockhash_cache.get().await?;
+            let (blockhash, lvbh) = rpc.get_latest_blockhash().await?;
             let tx = builder.build_signed_tx(&[ix], &key, &blockhash, &luts)?;
             let local_key = format!("place-{}", tx.signature_base58());
             ledger
@@ -348,7 +347,7 @@ async fn main() -> anyhow::Result<()> {
                 side,
                 order_id,
             })?;
-            let (blockhash, lvbh) = blockhash_cache.get().await?;
+            let (blockhash, lvbh) = rpc.get_latest_blockhash().await?;
             let tx = builder.build_signed_tx(&[ix], &key, &blockhash, &luts)?;
             println!("sig: {}", tx.signature_base58());
             match sender.submit_and_confirm(&tx, lvbh).await? {

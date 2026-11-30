@@ -74,7 +74,6 @@ pub struct DeriverseExecClientConfig {
     pub http_timeout_secs: u64,
     pub priority_fee_microlamports: u64,
     pub compute_unit_limit: u32, // budget includes crank CU (§4)
-    pub blockhash_refresh_secs: u64,
     pub signature_poll_interval_ms: u64,
     pub market_slippage_bps: u32, // → edge_price
     pub leverage: Option<u8>,     // 1–100; None = venue max (0)
@@ -92,7 +91,6 @@ impl Default for DeriverseExecClientConfig {
             http_timeout_secs: 15,
             priority_fee_microlamports: 1_000,
             compute_unit_limit: 400_000,
-            blockhash_refresh_secs: 30,
             signature_poll_interval_ms: 500,
             market_slippage_bps: 50,
             leverage: None,

@@ -208,6 +208,9 @@ struct State {
     account_calls: Vec<(String, Option<(u64, u64)>)>,
     program_accounts: HashMap<String, Vec<(String, Vec<u8>)>>,
     blockhash_fails: bool,
+    /// `get_latest_blockhash` answers; `None` serves the one scripted
+    /// blockhash.
+    blockhashes: Option<Seq<(String, u64)>>,
     send_results: VecDeque<Result<(), SendError>>,
     sent: Vec<String>,
     templates: Vec<SendScript>,
@@ -355,6 +358,12 @@ impl ScriptedRpc {
         self.st().blockhash_fails = true;
     }
 
+    /// `get_latest_blockhash` answers `(blockhash, last_valid_block_height)`
+    /// from `answers`, one per read (the last repeats).
+    pub fn set_blockhashes(&self, answers: Seq<(String, u64)>) {
+        self.st().blockhashes = Some(answers);
+    }
+
     /// Queue a `send_transaction` result: sends take them in order; an
     /// empty queue answers `Ok`.
     pub fn push_send(&self, result: Result<(), SendError>) {
@@ -462,7 +471,10 @@ impl SolanaRpc for ScriptedRpc {
         if fails {
             anyhow::bail!("scripted getLatestBlockhash failure");
         }
-        Ok((blockhash(), BLOCKHASH_LVBH))
+        Ok(match st.blockhashes.as_mut() {
+            Some(answers) => answers.next(),
+            None => (blockhash(), BLOCKHASH_LVBH),
+        })
     }
 
     async fn get_block_height(&self) -> anyhow::Result<u64> {
@@ -756,6 +768,23 @@ impl<'a> Reader<'a> {
             shift += 7;
         }
     }
+}
+
+/// The recent blockhash a sent transaction was signed against (base58):
+/// the 32 bytes after the v0 message's account keys.
+#[must_use]
+pub fn sent_blockhash(tx_b64: &str) -> String {
+    let tx = base64::engine::general_purpose::STANDARD
+        .decode(tx_b64)
+        .expect("tx base64");
+    let mut r = Reader { b: &tx, at: 0 };
+    let signatures = r.shortvec();
+    r.take(64 * signatures);
+    assert_eq!(r.byte(), 0x80, "v0 message prefix");
+    r.take(3);
+    let keys = r.shortvec();
+    r.take(32 * keys);
+    bs58::encode(r.take(32)).into_string()
 }
 
 /// The `NewSpotOrderData` of a sent transaction: a minimal v0 walk

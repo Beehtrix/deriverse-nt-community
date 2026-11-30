@@ -149,7 +149,7 @@ use crate::tx::build::{
     qty_to_raw, NewSpotOrderArgs, ResolvedLut, TxBuilder, VersionedTransaction, FIRST_VENUE_IX,
 };
 use crate::tx::keys::{load_signing_key, signer_pubkey};
-use crate::tx::send::{BlockhashCache, SubmitOutcome, TxLedger, TxRecord, TxSender};
+use crate::tx::send::{SubmitOutcome, TxLedger, TxRecord, TxSender};
 
 /// Raw prices divide by `DF = 10^9` (spec §1.3); the sign-flipped exponent of
 /// [`PRICE_PRECISION`], derived from it rather than duplicated.
@@ -560,7 +560,6 @@ struct Transport {
     /// One entry per `instruments` meta: `open_transport` fills both in one
     /// loop.
     luts: HashMap<u32, ResolvedLut>,
-    blockhash: BlockhashCache<dyn SolanaRpc>,
     sender: TxSender<dyn SolanaRpc>,
 }
 
@@ -730,7 +729,7 @@ impl Submitter {
     }
 
     /// One `NewSpotOrder` (`ioc = 1`, `order_type = 0`, `edge_price = 0`,
-    /// amount `wire_qty_raw`), signed against a cached blockhash.
+    /// amount `wire_qty_raw`), signed against a blockhash read for it.
     async fn sign(
         &self,
         order: &OrderAny,
@@ -744,7 +743,7 @@ impl Submitter {
             OrderSide::Sell => 1,
             other => anyhow::bail!("order side {other}"),
         };
-        let (hash, lvbh) = t.blockhash.get().await?;
+        let (hash, lvbh) = t.rpc.get_latest_blockhash().await?;
         let builder = TxBuilder {
             ctx: &t.ctx,
             compute_unit_limit: self.compute_unit_limit,
@@ -1086,7 +1085,6 @@ impl DeriverseExecutionClient {
             instruments.insert(id, (meta.clone(), ioc));
         }
         Ok(Transport {
-            blockhash: BlockhashCache::new(Arc::clone(&rpc), cfg.blockhash_refresh_secs),
             sender: TxSender {
                 rpc: Arc::clone(&rpc),
                 poll_interval_ms: cfg.signature_poll_interval_ms,

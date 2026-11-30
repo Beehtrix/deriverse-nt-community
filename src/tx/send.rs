@@ -182,37 +182,6 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
     }
 }
 
-/// Blockhash cache (spec §1.6): refreshed every `refresh_secs`; each caller
-/// pins the `last_valid_block_height` it was signed against.
-pub struct BlockhashCache<R: SolanaRpc + ?Sized> {
-    rpc: Arc<R>,
-    refresh_secs: u64,
-    cell: Mutex<Option<(std::time::Instant, String, u64)>>,
-}
-
-impl<R: SolanaRpc + ?Sized> BlockhashCache<R> {
-    #[must_use]
-    pub fn new(rpc: Arc<R>, refresh_secs: u64) -> Self {
-        Self {
-            rpc,
-            refresh_secs,
-            cell: Mutex::new(None),
-        }
-    }
-
-    pub async fn get(&self) -> anyhow::Result<(String, u64)> {
-        if let Some((at, hash, lvbh)) = self.cell.lock().expect("blockhash lock").clone() {
-            if at.elapsed() < Duration::from_secs(self.refresh_secs) {
-                return Ok((hash, lvbh));
-            }
-        }
-        let (hash, lvbh) = self.rpc.get_latest_blockhash().await?;
-        *self.cell.lock().expect("blockhash lock") =
-            Some((std::time::Instant::now(), hash.clone(), lvbh));
-        Ok((hash, lvbh))
-    }
-}
-
 /// Slot margin the expiry proof requires between the height-proving node's
 /// bank slot (slot_A, from `getEpochInfo.absoluteSlot`) and the searched
 /// status node's `context.slot`. Residual assumption (spec Invariant 5): a
@@ -501,13 +470,12 @@ mod tests {
         }
     }
 
-    /// M1c substrate seam: both generic transports accept `dyn SolanaRpc`
+    /// M1c substrate seam: the generic transport accepts `dyn SolanaRpc`
     /// (the execution client's `Transport` holds `Arc<dyn SolanaRpc>`,
     /// spec C2) — this must COMPILE, not just run.
     #[tokio::test(start_paused = true)]
-    async fn tx_sender_and_blockhash_cache_accept_dyn_rpc() {
+    async fn tx_sender_accepts_dyn_rpc() {
         let rpc: Arc<dyn SolanaRpc> = Arc::new(NodeRpc::new(100, 2));
-        let _cache = BlockhashCache::<dyn SolanaRpc>::new(Arc::clone(&rpc), 30);
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
             poll_interval_ms: 1,

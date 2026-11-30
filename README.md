@@ -315,8 +315,8 @@ and the file path ever appear. Treat the file as a secret: a hot wallet holds
 real funds, so fund it with what you are willing to have exposed.
 
 Other exec-config fields: `priority_fee_microlamports` and
-`compute_unit_limit` (Solana fee/compute budget), `blockhash_refresh_secs` and
-`signature_poll_interval_ms` (transaction lifecycle timing),
+`compute_unit_limit` (Solana fee/compute budget),
+`signature_poll_interval_ms` (how often a sent transaction's status is polled),
 `market_slippage_bps` (there is no native MARKET order on Deriverse — every
 MARKET order is actually sent as an IOC limit order, priced at a bound away
 from the top of book; this field sets how far), and `leverage` (1–100, or
