@@ -153,6 +153,8 @@ impl DeriverseRpcSubscriptionClient {
     }
 
     /// Spawn the connect/reconnect actor onto the ambient tokio runtime.
+    /// A client runs one actor: after `disconnect` it does not start again
+    /// (the data client builds a new client per session).
     pub fn connect(&self) {
         if self.started.swap(true, Ordering::AcqRel) {
             return;
@@ -163,85 +165,123 @@ impl DeriverseRpcSubscriptionClient {
         let resubscribe = Arc::clone(&self.resubscribe);
         let cancel = self.cancel.clone();
         tokio::spawn(async move {
-            let mut backoff_ms = 250u64;
-            'reconnect: loop {
-                if cancel.is_cancelled() {
+            let mut delay = RECONNECT_DELAY_MIN;
+            loop {
+                let began = tokio::time::Instant::now();
+                let end = run_session(&ws_url, commitment, &registry, &resubscribe, &cancel).await;
+                if end == SessionEnd::Cancelled {
                     break;
                 }
-                let (mut socket, _resp) = match tokio_tungstenite::connect_async(&ws_url).await {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        log::error!("deriverse ws connect failed: {e}; retry in {backoff_ms}ms");
-                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                        backoff_ms = (backoff_ms * 2).min(10_000);
-                        continue;
-                    }
-                };
-                backoff_ms = 250;
-                let mut next_id: u64 = 1;
-                {
-                    // Fresh socket ⇒ every live mapping is void; resend all.
-                    let mut reg = registry.lock().expect("ws registry lock");
-                    reg.pending.clear();
-                    reg.live.clear();
+                if began.elapsed() >= RECONNECT_DELAY_MAX {
+                    delay = RECONNECT_DELAY_MIN;
                 }
-                if resend_all(&mut socket, &registry, commitment, &mut next_id)
-                    .await
-                    .is_err()
-                {
-                    continue 'reconnect;
+                log::warn!("deriverse ws: reconnecting in {} ms", delay.as_millis());
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    () = tokio::time::sleep(delay) => {}
                 }
-                let mut last_text_at = tokio::time::Instant::now();
-                let mut staleness = tokio::time::interval(Duration::from_secs(5));
-                loop {
-                    tokio::select! {
-                        () = cancel.cancelled() => { let _ = socket.close(None).await; break 'reconnect; }
-                        () = resubscribe.notified() => {
-                            if resend_unsubscribed(&mut socket, &registry, commitment, &mut next_id).await.is_err() {
-                                continue 'reconnect;
-                            }
-                        }
-                        _ = staleness.tick() => {
-                            // slotSubscribe ticks ~2.5/s; >30s of silence on a
-                            // socket carrying any subscription = dead feed.
-                            let has_subs = !registry.lock().expect("ws registry lock").specs.is_empty();
-                            if has_subs && last_text_at.elapsed() > Duration::from_secs(30) {
-                                log::error!("deriverse ws stale (>30s no frames) — reconnecting");
-                                let _ = socket.close(None).await;
-                                continue 'reconnect;
-                            }
-                            // Periodic retry of bounced subscriptions: an
-                            // in-band error reply leaves the spec neither
-                            // live nor pending, and nothing else nudges it
-                            // on a healthy socket (the resubscribe Notify
-                            // only fires on register()). Tick cadence bounds
-                            // the retry rate — no hot loop against a
-                            // persistently bouncing server.
-                            if resend_unsubscribed(&mut socket, &registry, commitment, &mut next_id).await.is_err() {
-                                continue 'reconnect;
-                            }
-                        }
-                        frame = socket.next() => {
-                            match frame {
-                                Some(Ok(Message::Text(text))) => {
-                                    last_text_at = tokio::time::Instant::now();
-                                    handle_text(&text, &registry);
-                                }
-                                Some(Ok(Message::Ping(p))) => { let _ = socket.send(Message::Pong(p)).await; }
-                                Some(Ok(_)) => {}
-                                Some(Err(e)) => { log::error!("deriverse ws error: {e}"); continue 'reconnect; }
-                                None => { log::warn!("deriverse ws closed by peer"); continue 'reconnect; }
-                            }
-                        }
-                    }
-                }
+                delay = (delay * 2).min(RECONNECT_DELAY_MAX);
             }
             log::debug!("deriverse ws actor stopped");
         });
     }
 
+    /// Stop the actor and close its socket.
     pub fn disconnect(&self) {
         self.cancel.cancel();
+    }
+}
+
+/// Delay before the first reconnect. It doubles after every session, up to
+/// [`RECONNECT_DELAY_MAX`], and returns here after a session that lasted
+/// that long: a socket the peer drops sooner counts as a failed attempt,
+/// whether the drop came before the handshake or after it.
+const RECONNECT_DELAY_MIN: Duration = Duration::from_millis(250);
+const RECONNECT_DELAY_MAX: Duration = Duration::from_secs(10);
+
+#[derive(Debug, PartialEq, Eq)]
+enum SessionEnd {
+    /// `disconnect` was called; the socket is closed.
+    Cancelled,
+    /// The connect failed, or the socket ended, erred or went stale.
+    Dropped,
+}
+
+/// One socket, from connect to its end: subscribe every registered spec,
+/// then route frames until the socket ends or `cancel` fires.
+async fn run_session(
+    ws_url: &str,
+    commitment: Commitment,
+    registry: &Arc<Mutex<Registry>>,
+    resubscribe: &tokio::sync::Notify,
+    cancel: &CancellationToken,
+) -> SessionEnd {
+    let mut socket = match tokio_tungstenite::connect_async(ws_url).await {
+        Ok((socket, _resp)) => socket,
+        Err(e) => {
+            log::error!("deriverse ws connect failed: {e}");
+            return SessionEnd::Dropped;
+        }
+    };
+    let mut next_id: u64 = 1;
+    {
+        // Fresh socket ⇒ every live mapping is void; resend all.
+        let mut reg = registry.lock().expect("ws registry lock");
+        reg.pending.clear();
+        reg.live.clear();
+    }
+    if resend_all(&mut socket, registry, commitment, &mut next_id)
+        .await
+        .is_err()
+    {
+        return SessionEnd::Dropped;
+    }
+    let mut last_text_at = tokio::time::Instant::now();
+    let mut staleness = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => {
+                let _ = socket.close(None).await;
+                return SessionEnd::Cancelled;
+            }
+            () = resubscribe.notified() => {
+                if resend_unsubscribed(&mut socket, registry, commitment, &mut next_id).await.is_err() {
+                    return SessionEnd::Dropped;
+                }
+            }
+            _ = staleness.tick() => {
+                // slotSubscribe ticks ~2.5/s; >30s of silence on a
+                // socket carrying any subscription = dead feed.
+                let has_subs = !registry.lock().expect("ws registry lock").specs.is_empty();
+                if has_subs && last_text_at.elapsed() > Duration::from_secs(30) {
+                    log::error!("deriverse ws stale (>30s no frames) — reconnecting");
+                    let _ = socket.close(None).await;
+                    return SessionEnd::Dropped;
+                }
+                // Periodic retry of bounced subscriptions: an
+                // in-band error reply leaves the spec neither
+                // live nor pending, and nothing else nudges it
+                // on a healthy socket (the resubscribe Notify
+                // only fires on register()). Tick cadence bounds
+                // the retry rate — no hot loop against a
+                // persistently bouncing server.
+                if resend_unsubscribed(&mut socket, registry, commitment, &mut next_id).await.is_err() {
+                    return SessionEnd::Dropped;
+                }
+            }
+            frame = socket.next() => {
+                match frame {
+                    Some(Ok(Message::Text(text))) => {
+                        last_text_at = tokio::time::Instant::now();
+                        handle_text(&text, registry);
+                    }
+                    Some(Ok(Message::Ping(p))) => { let _ = socket.send(Message::Pong(p)).await; }
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => { log::error!("deriverse ws error: {e}"); return SessionEnd::Dropped; }
+                    None => { log::warn!("deriverse ws closed by peer"); return SessionEnd::Dropped; }
+                }
+            }
+        }
     }
 }
 

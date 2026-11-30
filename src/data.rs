@@ -279,7 +279,7 @@ pub fn instrument_from_meta(
 pub struct DeriverseDataClient {
     client_id: ClientId,
     config: DeriverseDataClientConfig,
-    rpc: Arc<DeriverseRpcClient>,
+    rpc: Arc<dyn SolanaRpc>,
     ws: Arc<DeriverseRpcSubscriptionClient>,
     freshness: FeedFreshness,
     directory: Arc<RwLock<Option<VenueDirectory>>>,
@@ -302,7 +302,7 @@ impl std::fmt::Debug for DeriverseDataClient {
 
 impl DeriverseDataClient {
     pub fn new(client_id: ClientId, config: DeriverseDataClientConfig) -> anyhow::Result<Self> {
-        let rpc = Arc::new(DeriverseRpcClient::new(
+        let rpc: Arc<dyn SolanaRpc> = Arc::new(DeriverseRpcClient::new(
             config.effective_rpc_url(),
             config.effective_program_id(),
             config.commitment,
@@ -338,6 +338,15 @@ impl DeriverseDataClient {
         self
     }
 
+    /// Read the venue through `rpc` instead of the configured HTTP endpoint
+    /// (call before connect()): the seam `DeriverseExecutionClient::with_rpc`
+    /// is for execution.
+    #[must_use]
+    pub fn with_rpc(mut self, rpc: Arc<dyn SolanaRpc>) -> Self {
+        self.rpc = rpc;
+        self
+    }
+
     fn expected_version(&self) -> u32 {
         self.config.effective_program_version()
     }
@@ -358,6 +367,61 @@ impl DeriverseDataClient {
             built += 1;
         }
         log::info!("bootstrapped {built} Deriverse instruments");
+    }
+
+    /// End the session `connect` began: its tasks stop and its socket
+    /// closes. The subscriptions are kept; the next `connect` feeds them.
+    fn end_session(&mut self) {
+        self.cancel.cancel();
+        self.ws.disconnect();
+        self.cancel = CancellationToken::new();
+        self.is_connected.store(false, Ordering::Release);
+    }
+
+    /// Subscribe `meta`'s instrument account on this session's socket and
+    /// turn its notifications into quotes of `id`.
+    fn spawn_quote_drain(&self, id: InstrumentId, meta: InstrMeta) {
+        let mut rx = self.ws.account_subscribe(meta.account.to_string());
+        let sender = get_data_event_sender();
+        let freshness = self.freshness.clone();
+        let instruments = Arc::clone(&self.instruments);
+        let cancel = self.cancel.clone();
+        let clock = self.clock;
+        let expected_version = self.expected_version();
+        get_runtime().spawn(async move {
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    maybe = rx.recv() => {
+                        let Some(n) = maybe else { break };
+                        // Invariant 1: strictly monotone slot, drop stale.
+                        if !freshness.try_advance(id, n.slot) {
+                            continue;
+                        }
+                        let snap = match decode_instr_account(&n.bytes, n.slot, expected_version) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                log::error!("deriverse account decode failed for {id}: {e}");
+                                continue;
+                            }
+                        };
+                        let (pp, sp, decs) = precision_of(&instruments, &id, &meta);
+                        let ts = clock.get_time_ns(); // wall-clock receive time
+                        if let Some(tick) = snapshot_to_quote(&snap, id, pp, sp, decs, ts) {
+                            if let (Some(b), Some(a)) = (snap.spot_bids.top(), snap.spot_asks.top()) {
+                                freshness.set_last_tob(id, b.px, a.px);
+                            }
+                            freshness.count_quote();
+                            if let Err(e) = sender.send(DataEvent::Data(Data::Quote(tick))) {
+                                log::error!("deriverse: failed to emit quote: {e}");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            log::debug!("deriverse quote drain stopped for {id}");
+        });
     }
 
     /// Heartbeat + staleness watchdog (§3 Invariant 2).
@@ -513,17 +577,13 @@ impl DataClient for DeriverseDataClient {
 
     fn stop(&mut self) -> anyhow::Result<()> {
         log::info!("Stopping {}", self.client_id);
-        self.cancel.cancel();
-        self.ws.disconnect();
-        self.is_connected.store(false, Ordering::Release);
+        self.end_session();
         Ok(())
     }
 
     fn reset(&mut self) -> anyhow::Result<()> {
-        self.cancel.cancel();
-        self.cancel = CancellationToken::new();
+        self.end_session();
         self.subscriptions.write().expect("subs lock").clear();
-        self.is_connected.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -542,9 +602,28 @@ impl DataClient for DeriverseDataClient {
             resolve_directory(self.rpc.as_ref(), &program_id, self.expected_version()).await?;
         self.bootstrap_instruments(&dir);
         *self.directory.write().expect("directory lock") = Some(dir);
+        // One subscription client per session: the one `end_session` stopped
+        // does not start again.
+        self.ws = Arc::new(DeriverseRpcSubscriptionClient::new(
+            self.config.effective_ws_url(),
+            self.config.commitment,
+        ));
         self.ws.connect();
         self.spawn_heartbeat_and_watchdog();
         self.spawn_reconcile();
+        // The engine forwards a quote subscription once
+        // (`DataClientAdapter::subscribe_quotes`) and not again after a
+        // reconnect: the ones held from the session before are fed here.
+        let held: Vec<(InstrumentId, InstrMeta)> = self
+            .subscriptions
+            .read()
+            .expect("subs lock")
+            .iter()
+            .map(|(id, meta)| (*id, meta.clone()))
+            .collect();
+        for (id, meta) in held {
+            self.spawn_quote_drain(id, meta);
+        }
         self.is_connected.store(true, Ordering::Release);
         log::info!("Connected: client_id={}", self.client_id);
         Ok(())
@@ -554,10 +633,7 @@ impl DataClient for DeriverseDataClient {
         if self.is_disconnected() {
             return Ok(());
         }
-        self.cancel.cancel();
-        self.ws.disconnect();
-        self.cancel = CancellationToken::new();
-        self.is_connected.store(false, Ordering::Release);
+        self.end_session();
         log::info!("Disconnected: client_id={}", self.client_id);
         Ok(())
     }
@@ -591,48 +667,7 @@ impl DataClient for DeriverseDataClient {
             .write()
             .expect("subs lock")
             .insert(id, meta.clone());
-
-        let mut rx = self.ws.account_subscribe(meta.account.to_string());
-        let sender = get_data_event_sender();
-        let freshness = self.freshness.clone();
-        let instruments = Arc::clone(&self.instruments);
-        let cancel = self.cancel.clone();
-        let clock = self.clock;
-        let expected_version = self.expected_version();
-        get_runtime().spawn(async move {
-            loop {
-                tokio::select! {
-                    () = cancel.cancelled() => break,
-                    maybe = rx.recv() => {
-                        let Some(n) = maybe else { break };
-                        // Invariant 1: strictly monotone slot, drop stale.
-                        if !freshness.try_advance(id, n.slot) {
-                            continue;
-                        }
-                        let snap = match decode_instr_account(&n.bytes, n.slot, expected_version) {
-                            Ok(s) => s,
-                            Err(e) => {
-                                log::error!("deriverse account decode failed for {id}: {e}");
-                                continue;
-                            }
-                        };
-                        let (pp, sp, decs) = precision_of(&instruments, &id, &meta);
-                        let ts = clock.get_time_ns(); // wall-clock receive time
-                        if let Some(tick) = snapshot_to_quote(&snap, id, pp, sp, decs, ts) {
-                            if let (Some(b), Some(a)) = (snap.spot_bids.top(), snap.spot_asks.top()) {
-                                freshness.set_last_tob(id, b.px, a.px);
-                            }
-                            freshness.count_quote();
-                            if let Err(e) = sender.send(DataEvent::Data(Data::Quote(tick))) {
-                                log::error!("deriverse: failed to emit quote: {e}");
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            log::debug!("deriverse quote drain stopped for {id}");
-        });
+        self.spawn_quote_drain(id, meta);
         log::debug!("Subscribed quotes: {id}");
         Ok(())
     }
